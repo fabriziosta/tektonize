@@ -78,4 +78,5 @@ def param_schema_from_text(text: str) -> ParamSchema:
 def format_param_schema_assignment(schema: ParamSchema, *, name: str = "_PARAM_SCHEMA") -> str:
     """Emit a Python assignment for an unbound ParamSchema (no values)."""
     required = ", ".join(repr(n) for n in schema.required)
-    return f"{name} = ParamSchema(required=[{required}])"
+    declarations = f", declarations={schema.declarations!r}" if schema.declarations else ""
+    return f"{name} = ParamSchema(required=[{required}]{declarations})"

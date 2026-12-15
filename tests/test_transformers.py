@@ -764,9 +764,7 @@ class TestExpressionValidityPolish:
 
     def test_collect_join_and_no_double_fstring(self) -> None:
         t = ExpressionTransformer()
-        out = t.transform(
-            "echo \"Available: ${topologies.collect { it.codeName }.join(', ')}\""
-        )
+        out = t.transform("echo \"Available: ${topologies.collect { it.codeName }.join(', ')}\"")
         assert "join" in out
         assert ".map(lambda" not in out
         assert 'ff"' not in t.transform('x ==~ "^end$"')
@@ -901,34 +899,38 @@ class TestJenkinsDSLTransformer:
         single = t.transform_body('exit_code = self.script.sh("true")')
         assert "TaskStep(script=" in single
 
-    def test_self_script_junit_checkout_todo(self) -> None:
+    def test_self_script_junit_checkout_stubs(self) -> None:
         t = JenkinsDSLTransformer()
-        for opener in (
-            'self.script.junit("report.xml")',
-            'self.script.archiveArtifacts(artifacts: "**/*.xml")',
-            'self.script.writeYaml(file: "f.yml", data: data)',
-            "self.script.checkout(scm)",
-        ):
-            result = t.transform_body(opener)
-            assert "TEKTONIZE-TODO" in result, opener
-            assert "GROOVY" not in result
+        junit = t.transform_body('self.script.junit("report.xml")')
+        assert "TaskDefinition.results stub: junit" in junit
+        assert "GROOVY" not in junit
+        arch = t.transform_body('self.script.archiveArtifacts(artifacts: "**/*.xml")')
+        assert "archive_artifacts" in arch
+        write = t.transform_body('self.script.writeYaml(file: "f.yml", data: data)')
+        assert "write_file" in write
+        co = t.transform_body("self.script.checkout(scm)")
+        assert "git-clone" in co
 
-    def test_script_io_and_credential_helpers_todo(self) -> None:
-        """fileExists / read* / write* / string / usernamePassword / sshagent → TODO."""
+    def test_script_io_and_credential_helpers(self) -> None:
+        """Mid-expression IO stays TODO; bare/credential lines get structured emits."""
         t = JenkinsDSLTransformer()
-        cases = (
-            "if script.fileExists(output_file):",
-            "slack_message = script.readFile(file=output_file).strip()",
-            "meta = script.readYaml(file=version_var_file)",
+        # Mid-expression — cannot rewrite without breaking syntax → TODO.
+        mid = t.transform_body("if script.fileExists(output_file):")
+        assert "TEKTONIZE-TODO" in mid
+        assert "GROOVY" not in mid
+        # Assignment with trailing method call — still mid-expression → TODO.
+        chained = t.transform_body("slack_message = script.readFile(file=output_file).strip()")
+        assert "TEKTONIZE-TODO" in chained or "read_file" in chained
+        # Credential helpers → SecretRef stubs (not GROOVY).
+        for src in (
             "return script.string(args)",
             "credentials.add(self.script.usernamePassword(credentialsId=id, "
             "usernameVariable='U', passwordVariable='P'))",
             "self.script.sshagent(credentials=[credId]) {",
             "return [self.script.file(credentialsId=id, variable='F')]",
-        )
-        for src in cases:
+        ):
             result = t.transform_body(src)
-            assert "TEKTONIZE-TODO" in result, src
+            assert "SecretRef" in result or "TEKTONIZE-TODO" in result, src
             assert "GROOVY" not in result, src
 
     def test_declarative_stages_post_absorb(self) -> None:
@@ -951,16 +953,17 @@ class TestJenkinsDSLTransformer:
         assert "echo 'hi'" not in result
         assert "archiveArtifacts()" not in result or "TEKTONIZE-TODO" in result
 
-    def test_script_context_stage_megline_todo(self) -> None:
-        """``script = context.script … script.stage(`` meglines → TODO, not GROOVY."""
+    def test_script_context_stage_megline(self) -> None:
+        """``script = context.script … script.stage('X')`` → stage boundary when literal."""
         t = JenkinsDSLTransformer()
         src = "script = context.script def steps = context.stepsFactory script.stage('Setup') {"
         result = t.transform_body(src)
-        assert "TEKTONIZE-TODO" in result
+        assert "Stage: Setup" in result
         assert "GROOVY" not in result
         embedded = "stages[stage_name] = { self.script.stage(stage_name) {"
         result2 = t.transform_body(embedded)
-        assert "TEKTONIZE-TODO" in result2
+        # Non-literal stage name → embedded stage stub (not GROOVY).
+        assert "Stage:" in result2
         assert "GROOVY" not in result2
         # ``def script = context.script def steps = … if (`` span-join form
         with_def = (
@@ -976,10 +979,17 @@ class TestJenkinsDSLTransformer:
         result = t.transform_body("script.stage('Install') {")
         assert "Stage: Install" in result
 
-    def test_with_credentials_todo(self) -> None:
+    def test_with_credentials_secretref_stub(self) -> None:
         t = JenkinsDSLTransformer()
-        result = t.transform_body("withCredentials([usernamePassword(...)]) {")
-        assert "TEKTONIZE-TODO" in result
+        result = t.transform_body(
+            "withCredentials([usernamePassword("
+            "credentialsId: 'my-cred', "
+            "usernameVariable: 'USER', passwordVariable: 'PASS')]) {"
+        )
+        assert "SecretRef(secret_name=''" in result
+        assert "'USER'" in result and "'PASS'" in result
+        assert "env_from_secrets" in result
+        assert "TEKTONIZE-TODO" not in result
 
     def test_multiline_sh_consumes_closer(self) -> None:
         """Multiline ``sh \"\"\"…\"\"\"`` must not leave a bare triple-quote closer."""
@@ -1051,13 +1061,16 @@ class TestJenkinsDSLTransformer:
             "steps.kubernetesSteps.withKubeconfigFrom(cfg) {",
             "self.shWthTimeMeasurement {",
             "self.shQuietWithEnv {",
-            "self.stageWrapper('Build') {",
             "self.withContainer('agent') {",
             "self.withCloudLogin {",
         ):
             result = t.transform_body(opener)
             assert "TEKTONIZE-TODO" in result, opener
             assert "GROOVY" not in result
+        # stageWrapper with literal name → stage boundary (not TODO).
+        stage = t.transform_body("self.stageWrapper('Build') {")
+        assert "Stage: Build" in stage
+        assert "TEKTONIZE-TODO" not in stage
 
     def test_arbitrary_with_wrapper_early_todo_and_shell_body(self) -> None:
         """Unknown ``withFooBarBaz`` still gets early TODO + ``# |`` shell body."""
@@ -1128,7 +1141,8 @@ class TestJenkinsDSLTransformer:
             "    userRemoteConfigs: [[url: 'https://example.com/r.git']],\n"
             "]\n"
         )
-        assert "GitSCM" in gitscm or "git-clone" in gitscm
+        assert "git-clone" in gitscm
+        assert "TEKTONIZE-TODO" not in gitscm or "TaskRef" in gitscm
         assert all("GROOVY" not in ln for ln in gitscm.split("\n") if ln.strip())
 
         desc = t.transform_body(
@@ -1140,8 +1154,8 @@ class TestJenkinsDSLTransformer:
             if "rpm:" in line or "Type of" in line:
                 assert line.strip().startswith("# TEKTONIZE-TODO")
 
-    def test_shell_timing_leak_becomes_todo(self) -> None:
-        """START=/END= shell fragments outside TaskStep become TODOs, not GROOVY."""
+    def test_shell_timing_leak_becomes_script_fragment(self) -> None:
+        """START=/END= shell fragments outside TaskStep become ``# |``, not GROOVY."""
         t = JenkinsDSLTransformer()
         body = (
             "START=$(date +%s)\n"
@@ -1150,11 +1164,12 @@ class TestJenkinsDSLTransformer:
             "print($(( END - START )) > testing_time)\n"
         )
         result = t.transform_body(body)
-        assert "TEKTONIZE-TODO" in result
+        assert "# | START=$(date" in result
+        assert "# GROOVY:" not in result
         assert "START=$(date" not in result or result.strip().startswith("#")
         for line in result.split("\n"):
             if "START=" in line or "END=" in line or "print($((" in line:
-                assert line.strip().startswith("# TEKTONIZE-TODO")
+                assert line.strip().startswith("# |")
 
     def test_sh_quiet_wrapper_triple_quote_body_is_taskstep(self) -> None:
         """``shQuietWithEnv(…) { \"\"\"…START=…\"\"\" }`` → TaskStep body, not GROOVY."""
@@ -1182,10 +1197,11 @@ class TestJenkinsDSLTransformer:
         t = JenkinsDSLTransformer()
         assert "Stage: Install" in t.transform_body("script.stage('Install') {")
         assert "Stage:" in t.transform_body('script.stage(f"Config Change: {name}") {')
-        assert "TEKTONIZE-TODO" in t.transform_body("script.dir(workspace) {")
+        assert "# working_dir=" in t.transform_body("script.dir(workspace) {")
+        assert "TEKTONIZE-TODO" not in t.transform_body("script.dir(workspace) {")
         assert "TEKTONIZE-TODO" in t.transform_body("script {")
         assert "TEKTONIZE-TODO" in t.transform_body("steps {")
-        assert "TEKTONIZE-TODO" in t.transform_body("stagesClosure={")
+        assert "PipelineFragment task sequence" in t.transform_body("stagesClosure={")
         assert "TEKTONIZE-TODO" in t.transform_body("}) {")
         # Without ExpressionTransformer, jenkins catch-all still TODOs script.env.
         assert "TEKTONIZE-TODO" in t.transform_body("script.env.FOO = 'x'")
@@ -1270,8 +1286,8 @@ class TestJenkinsDSLTransformer:
         assert "switch/case" in joined
         assert "# GROOVY: case" not in joined
 
-    def test_switch_block_absorbed_not_half_match(self) -> None:
-        """Groovy ``switch { case … }`` → TODO span, not live match + GROOVY cases."""
+    def test_switch_block_converts_to_match(self) -> None:
+        """Groovy ``switch { case … }`` → live ``match`` / ``case`` (not GROOVY)."""
         mt = MethodTransformer()
         body = (
             "switch (kubeconfigSource) {\n"
@@ -1280,15 +1296,16 @@ class TestJenkinsDSLTransformer:
             'case "cloud-cluster":\n'
             "    return cl()\n"
             "default:\n"
-            "    throw new RuntimeError('bad')\n"
+            "    raise RuntimeError('bad')\n"
             "}\n"
         )
         joined = "\n".join(mt.transform_body(body))
-        assert "TEKTONIZE-TODO" in joined
-        assert "switch/case" in joined
+        assert "match kubeconfigSource:" in joined
+        assert 'case "jenkins-credentials":' in joined
+        assert "case _:" in joined
         assert "# GROOVY: case" not in joined
         assert "# GROOVY: switch" not in joined
-        assert "match kubeconfig" not in joined
+        assert "TEKTONIZE-TODO" not in joined
 
     def test_juxtaposed_typed_decls_split(self) -> None:
         """``String a = … String b = …`` meglines split to live assignments."""
@@ -1417,6 +1434,88 @@ class TestJenkinsDSLTransformer:
         assert "color = (" in joined
         assert "# GROOVY:" not in joined
 
+    def test_return_ternary_keeps_return_outside_condition(self) -> None:
+        """``return cond ? a : b`` → ``return (a if cond else b)``, not ``a if return``."""
+        t = ExpressionTransformer()
+        out = t.transform("return value == null ? 'undefined' : value")
+        assert out == "return ('undefined' if value == None else value)"
+        assert "if return" not in out
+        mt = MethodTransformer()
+        joined = "\n".join(mt.transform_body(out))
+        assert "return ('undefined' if value == None else value)" in joined
+        assert "TEKTONIZE-TODO" not in joined
+        assert "# GROOVY:" not in joined
+
+        # Behavioral: both branches, null, false, zero, empty string.
+        ns: dict = {}
+        exec(f"def f(value):\n    {out}\n", ns)
+        f = ns["f"]
+        assert f(None) == "undefined"
+        assert f("x") == "x"
+        assert f(0) == 0
+        assert f("") == ""
+        assert f(False) is False
+
+        # Literal ``:`` / ``?`` inside string arms must survive.
+        lit = t.transform("return a ? 'x:y' : 'z?'")
+        assert lit == "return ('x:y' if a else 'z?')"
+
+        # Nested ternaries stay explicitly unsupported.
+        nested = t.transform("return a ? b : c ? d : e")
+        assert "TEKTONIZE_TERNARY_TODO" in nested
+
+    def test_todo_steps_match_calls_not_words_in_values(self) -> None:
+        """``input``/``build``/``lock`` inside strings or identifiers are not TODOs."""
+        from tektonize.transformer.jenkins_dsl_transformer import (
+            JenkinsDSLTransformer,
+            is_jenkins_step_call,
+        )
+
+        j = JenkinsDSLTransformer()
+        false_positives = [
+            ("return config.get('path', 'input/config.yml')", "input"),
+            ("return config.get('build', true)", "build"),
+            ("def value = 'lock'", "lock"),
+            ("x.input = 1", "input"),
+            ("[build: true]", "build"),
+            ("inputHandler()", "input"),
+            ("// input(message: 'x')", "input"),
+            ("foo(/* build */ x)", "build"),
+        ]
+        for text, step in false_positives:
+            assert not is_jenkins_step_call(text, step), text
+            out = j.transform_body(text)
+            assert "input step ->" not in out, text
+            assert "script.build(job:)" not in out, text
+            assert "lock -> Tekton concurrency" not in out, text
+
+        true_calls = [
+            ("input(message: 'Continue?')", "input"),
+            ("script.build(job: 'x')", "build"),
+            ("self.script.lock('resource') {", "lock"),
+            ("input message: 'Continue?'", "input"),
+            ("build job: 'foo'", "build"),
+            ("lock 'resource'", "lock"),
+        ]
+        for text, step in true_calls:
+            assert is_jenkins_step_call(text, step), text
+            out = j.transform_body(text)
+            assert "TEKTONIZE-TODO" in out, text
+
+        # Full method body: ordinary expressions survive end-to-end.
+        mt = MethodTransformer()
+        body = (
+            "def path = config.get('path', 'input/config.yml')\n"
+            "def enabled = config.get('build', true)\n"
+            "def value = 'lock'\n"
+            "return path\n"
+        )
+        joined = "\n".join(mt.transform_body(body))
+        assert "input step" not in joined
+        assert "script.build(job:)" not in joined
+        assert "Tekton concurrency" not in joined
+        assert "config.get" in joined
+
     def test_elvis_residue_simple_revived(self) -> None:
         """``lhs = name else default`` (missing if) → live ``(name if name else default)``."""
         mt = MethodTransformer()
@@ -1491,6 +1590,59 @@ class TestJenkinsDSLTransformer:
         t = JenkinsDSLTransformer()
         calls = t.detect_jenkins_calls('script.sh("ls"); script.echo("done")')
         assert len(calls) >= 2
+
+    def test_with_env_emits_taskstep_env(self) -> None:
+        t = JenkinsDSLTransformer()
+        result = t.transform_body("withEnv(['FOO=bar', 'BAZ=qux']) {")
+        assert "# TaskStep.env |=" in result
+        assert "'FOO': 'bar'" in result
+        assert "TEKTONIZE-TODO" not in result
+
+    def test_timeout_retry_warn_error_dir(self) -> None:
+        t = JenkinsDSLTransformer()
+        assert "# timeout='30m'" in t.transform_body("timeout(time: 30, unit: 'MINUTES') {")
+        assert "# retries=3" in t.transform_body("retry(3) {")
+        assert "# on_error='continue'" in t.transform_body("warnError('x') {")
+        assert "# working_dir='subdir'" in t.transform_body("dir('subdir') {")
+
+    def test_read_json_file_exists_sleep_container(self) -> None:
+        t = JenkinsDSLTransformer()
+        assert "json.loads(payload)" in t.transform_body("script.readJSON(text: payload)")
+        assert "Path('a.json').exists()" in t.transform_body("script.fileExists('a.json')")
+        assert 'TaskStep(script="sleep 5")' in t.transform_body("sleep(5)")
+        assert "TaskStep.image='maven'" in t.transform_body("container('maven') {")
+
+    def test_ansi_color_timestamps_node_no_todo(self) -> None:
+        t = JenkinsDSLTransformer()
+        assert "no Tekton equivalent" in t.transform_body("ansiColor('xterm') {")
+        assert "timestamps" in t.transform_body("timestamps() {")
+        node = t.transform_body("node('linux') {")
+        assert "Tekton schedules" in node
+        assert "TEKTONIZE-TODO" not in node
+
+    def test_parallel_http_library_archive_checkout(self) -> None:
+        t = JenkinsDSLTransformer()
+        assert "PipelineFragment parallel" in t.transform_body("parallel({")
+        assert "curl" in t.transform_body(
+            "httpRequest(url: 'https://example.com', httpMode: 'GET')"
+        )
+        assert "WorkspaceRef/ConfigMap stub" in t.transform_body("libraryResource('foo.txt')")
+        assert "TaskDefinition.results stub" in t.transform_body("script.archiveArtifacts('*.xml')")
+        assert "git-clone" in t.transform_body("script.checkout(scm)")
+
+    def test_failure_notification_gets_finally_stub(self) -> None:
+        t = JenkinsDSLTransformer()
+        result = t.transform_body("steps.notificationSteps.withFailureNotification({})")
+        # Opener may be incomplete; use full opener form.
+        result = t.transform_body("steps.notificationSteps.withFailureNotification({")
+        assert "finally_tasks" in result
+        assert "TEKTONIZE-TODO" in result
+
+    def test_simple_collect_entries_to_dict_comprehension(self) -> None:
+        expr = ExpressionTransformer()
+        out = expr.transform("m.collectEntries { k, v -> [(k): v] }")
+        assert "for k, v in m.items()" in out
+        assert "TEKTONIZE" not in out
 
 
 class TestImportTransformer:

@@ -304,6 +304,12 @@ def _print_stage_failure_list(stage_report_path: Path, *, limit: int = 20) -> No
     ),
 )
 @click.option(
+    "--bindings",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=None,
+    help="Declarative YAML/JSON binding profile (Secret references, images, capabilities, workspace slots).",
+)
+@click.option(
     "--default-image",
     type=str,
     default=None,
@@ -317,6 +323,7 @@ def convert(
     no_intermediates: bool,
     dsl_hints: Path | None,
     default_image: str | None,
+    bindings: Path | None,
 ) -> None:
     """Convert an entire Groovy shared library to Python + Tekton.
 
@@ -325,6 +332,7 @@ def convert(
     """
     from tektonize.converter import Converter
     from tektonize.dsl_hints import load_dsl_hints
+    from tektonize.tekton.binding_profile import load_profile
 
     resolved_output = _resolve_output_dir(
         input_dir=input_dir, output_dir=output_dir, in_place=in_place
@@ -343,6 +351,7 @@ def convert(
         progress=True,
         dsl_hints=load_dsl_hints(dsl_hints),
         default_image=default_image,
+        binding_profile=load_profile(bindings),
     )
     converter.run()
     # Report (incl. Stages table) is the sole summary — no second timing list.
@@ -386,6 +395,12 @@ def convert(
     ),
 )
 @click.option(
+    "--bindings",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=None,
+    help="Declarative YAML/JSON binding profile (Secret references, images, capabilities, workspace slots).",
+)
+@click.option(
     "--default-image",
     type=str,
     default=None,
@@ -397,6 +412,7 @@ def convert_file(
     in_place: bool,
     dsl_hints: Path | None,
     default_image: str | None,
+    bindings: Path | None,
 ) -> None:
     """Convert a single Groovy file to Python + Tekton.
 
@@ -407,6 +423,7 @@ def convert_file(
     from tektonize.converter import Converter
     from tektonize.discovery import find_shared_library_root, is_test_groovy
     from tektonize.dsl_hints import load_dsl_hints
+    from tektonize.tekton.binding_profile import load_profile
 
     library_root = find_shared_library_root(input_file) or input_file.parent
     if is_test_groovy(input_file, root=library_root):
@@ -427,6 +444,7 @@ def convert_file(
         progress=True,
         dsl_hints=load_dsl_hints(dsl_hints),
         default_image=default_image,
+        binding_profile=load_profile(bindings),
     )
     result = converter.run()
     if result["failed"] > 0:

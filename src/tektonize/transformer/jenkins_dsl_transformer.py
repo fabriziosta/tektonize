@@ -10,7 +10,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
-from tektonize.markers import TODO_PREFIX, todo_comment
+from tektonize.markers import todo_comment
 
 
 @dataclass
@@ -33,56 +33,52 @@ class TektonMapping:
     is_stage_boundary: bool = False
 
 
-# Jenkins steps -> Python/Tekton equivalents
+# Jenkins steps -> Python/Tekton equivalents (used by detect_jenkins_calls + docs).
+# Live emission for these often goes through dedicated handlers below.
 STEP_MAPPINGS: dict[str, str] = {
     "sh": "TaskStep(script={args})",
     "echo": "print({args})",
     "error": "raise RuntimeError({args})",
-    "sleep": "# sleep({args})",
-    "writeFile": "# write_file({args})",
+    "sleep": '# TaskStep(script="sleep {args}")',
+    "writeFile": "# TaskStep(script=write_file {args})",
     "readFile": "# read_file({args})",
     "readJSON": "json.loads({args})",
-    "archiveArtifacts": (
-        f"# {TODO_PREFIX} archiveArtifacts -> workspace result\n# archive_artifacts({{args}})"
-    ),
-    "junit": f"# {TODO_PREFIX} junit -> Tekton task result\n# junit({{args}})",
-    "cleanWs": f"# {TODO_PREFIX} cleanWs -> workspace cleanup\n# clean_workspace({{args}})",
-    "checkout": f"# {TODO_PREFIX} checkout -> git-clone task\n# checkout({{args}})",
-    "unstash": f"# {TODO_PREFIX} unstash -> workspace\n# unstash({{args}})",
-    "stash": f"# {TODO_PREFIX} stash -> workspace\n# stash({{args}})",
+    "archiveArtifacts": "# TaskDefinition.results stub: archive_artifacts({args})",
+    "junit": "# TaskDefinition.results stub: junit({args})",
+    "cleanWs": "# WorkspaceRef cleanup: clean_workspace({args})",
+    "checkout": "# TaskRef(task_ref='git-clone')",
+    "unstash": "# WorkspaceRef stub: unstash({args})",
+    "stash": "# WorkspaceRef stub: stash({args})",
 }
 
-# Jenkins / plugin steps that get TODO markers (exact names).
-# Library-specific with*/sh* wrappers are handled structurally — see
-# ``_WRAPPER_OPENER_RE`` — not by listing product method names here.
+# Jenkins / plugin steps that remain TEKTONIZE-TODO (category C / out of core).
+# A/B steps (timeout, retry, withEnv, …) are handled by dedicated emitters below.
+# Library-specific with*/sh* wrappers are structural — see ``_WRAPPER_OPENER_RE``.
 TODO_STEPS: dict[str, str] = {
     "build": "script.build(job:) requires job-invoker converter to create separate PipelineRun",
-    "libraryResource": "script.libraryResource() -> map to Tekton configMap or workspace file",
-    "httpRequest": "script.httpRequest() -> replace with curl in task step or dedicated HTTP task",
     "slackSend": "slackSend -> Tekton finally task or notification mechanism",
     "input": "input step -> manual approval task (Tekton CustomRun or Pipeline approval gate)",
     "emailext": "emailext -> notification task",
-    "timeout": "timeout -> Tekton task timeout field",
-    "retry": "retry -> Tekton task retries field",
-    "parallel": "parallel -> Tekton Pipeline parallel tasks",
     "lock": "lock -> Tekton concurrency controls",
     "milestone": "milestone -> Tekton Pipeline ordering",
     "properties": "properties() -> Tekton PipelineRun params/triggers",
-    "node": "node() -> Tekton task runs on any available pod by default",
-    "podTemplate": "podTemplate -> Tekton task pod template",
-    "container": "container() -> Tekton task step image",
-    "ansiColor": "ansiColor -> no equivalent needed",
-    "timestamps": "timestamps -> Tekton logs include timestamps natively",
-    "warnError": "warnError -> try/except with continue-on-error",
-    "catchError": "catchError -> onError: continue",
     "withVault": "withVault() -> map to Tekton Vault sidecar or External Secrets Operator",
     "wrap": "wrap([$class: 'BuildUser']) -> no equivalent; user info from trigger context",
     "addInfoBadge": "addInfoBadge -> no equivalent; use Tekton task result annotations",
     "removeBadges": "removeBadges -> no equivalent",
     "reportResults": "reportResults -> custom Tekton task for results upload",
     "stepReportResults": "stepReportResults -> custom Tekton task for results upload",
-    # Non-with*/sh* library helpers still matched by exact name (vendor-neutral).
-    "stageWrapper": "stageWrapper -> Tekton task / stage boundary",
+}
+
+# Unit suffixes Jenkins timeout() accepts → Tekton duration suffix.
+_TIMEOUT_UNITS: dict[str, str] = {
+    "NANOSECONDS": "ns",
+    "MICROSECONDS": "us",
+    "MILLISECONDS": "ms",
+    "SECONDS": "s",
+    "MINUTES": "m",
+    "HOURS": "h",
+    "DAYS": "d",
 }
 
 
@@ -306,12 +302,7 @@ class JenkinsDSLTransformer:
             ):
                 if stripped in ('"""', "'''", '""")', "''')"):
                     self._shell_leak_todo = False
-                return [
-                    todo_comment(
-                        "shell timing body -> part of prior TaskStep / wrapper TODO",
-                        indent=indent,
-                    )
-                ]
+                return [f"{indent}# | {stripped}"]
             self._shell_leak_todo = False
             # Fall through.
 
@@ -320,12 +311,7 @@ class JenkinsDSLTransformer:
             stripped,
         ) and not stripped.startswith(("//", "#")):
             self._shell_leak_todo = True
-            return [
-                todo_comment(
-                    "shell timing body -> TaskStep script fragment",
-                    indent=indent,
-                )
-            ]
+            return [f"{indent}# | {stripped}"]
 
         # ansible-playbook / source / sshagent / inventory host lines.
         if self._SHELL_CMD_RE.match(stripped) and not stripped.startswith(("//", "#")):
@@ -333,14 +319,8 @@ class JenkinsDSLTransformer:
                 depth = stripped.count("{") - stripped.count("}")
                 if depth > 0:
                     self._block_todo_depth = depth
-            if self._shell_body_ctx or self._sh_quote is not None:
-                return [f"{indent}# | {stripped}"]
-            return [
-                todo_comment(
-                    "shell command body -> TaskStep script fragment",
-                    indent=indent,
-                )
-            ]
+            # Prefer ``# |`` (TaskStep script fragment) over orphan TODO.
+            return [f"{indent}# | {stripped}"]
 
         # Map-arg tails after ``withFailureNotification({`` / ``([`` TODO opener.
         if self._with_map_todo:
@@ -533,7 +513,7 @@ class JenkinsDSLTransformer:
             label = m.group(1).strip().strip("'\"")
             return [f"{indent}# --- Stage: {label} ---"]
 
-        # Mid-line IO / credential helpers → whole-line TODO (not GROOVY).
+        # Mid-line IO / credential helpers → structured emit (not GROOVY).
         if self._SCRIPT_IO_CRED_RE.search(stripped) and not stripped.startswith(("//", "#")):
             step_m = re.search(
                 r"\b(?:self\.)?script\.(\w+)\s*\(",
@@ -545,6 +525,9 @@ class JenkinsDSLTransformer:
                 depth = stripped.count("{") - stripped.count("}")
                 if depth > 0:
                     self._block_todo_depth = depth
+            mapped = self._emit_script_io_step(step, stripped, indent)
+            if mapped is not None:
+                return mapped
             return [
                 todo_comment(
                     f"script.{step} -> Tekton credentials / workspace step",
@@ -565,6 +548,13 @@ class JenkinsDSLTransformer:
             depth = stripped.count("{") - stripped.count("}")
             if depth > 0:
                 self._block_todo_depth = depth
+            # Prefer stage boundary when a literal stage name is present.
+            stage_m = re.search(
+                r"\b(?:self\.)?script\.stage\s*\(\s*(['\"])([^'\"]+)\1",
+                stripped,
+            )
+            if stage_m:
+                return [f"{indent}# --- Stage: {stage_m.group(2)} ---"]
             return [
                 todo_comment(
                     "script=context.script megline -> Tekton stage sequence",
@@ -581,14 +571,16 @@ class JenkinsDSLTransformer:
             depth = stripped.count("{") - stripped.count("}")
             if depth > 0:
                 self._block_todo_depth = depth
-            return [
-                todo_comment(
-                    "embedded script.stage -> Tekton stage boundary (not converted)",
-                    indent=indent,
-                )
-            ]
+            stage_m = re.search(
+                r"\b(?:self\.)?script\.stage\s*\(\s*(['\"])([^'\"]+)\1",
+                stripped,
+            )
+            if stage_m:
+                return [f"{indent}# --- Stage: {stage_m.group(2)} ---"]
+            # Non-literal stage arg — still mark a stage boundary stub.
+            return [f"{indent}# --- Stage: (embedded) ---"]
 
-        # self.script.junit / archiveArtifacts / writeYaml / checkout → TODO
+        # self.script.junit / archiveArtifacts / writeYaml / checkout → structured emit
         m = re.match(
             rf"^{sp}(\w+)\s*\(",
             stripped,
@@ -600,6 +592,9 @@ class JenkinsDSLTransformer:
             and (stripped.startswith("self.script.") or stripped.startswith("script."))
         ):
             step = m.group(1)
+            mapped = self._emit_script_io_step(step, stripped, indent)
+            if mapped is not None:
+                return mapped
             return [
                 todo_comment(
                     f"script.{step} -> Tekton task result / workspace step",
@@ -607,16 +602,17 @@ class JenkinsDSLTransformer:
                 )
             ]
 
-        # script.dir(...) { -> workingDir TODO
-        if re.search(r"(?:^|\.)dir\s*\(", stripped) and (
-            stripped.rstrip().endswith("{") or ") {" in stripped
+        # script.dir(...) { -> working_dir=
+        dir_m = re.search(
+            r"(?:^|\.)dir\s*\(\s*(.+?)\s*\)\s*\{?\s*$",
+            stripped,
+        )
+        if dir_m and (
+            stripped.rstrip().endswith("{") or ") {" in stripped or stripped.rstrip().endswith(")")
         ):
-            return [
-                todo_comment(
-                    "script.dir -> Tekton workingDir / workspace subpath",
-                    indent=indent,
-                )
-            ]
+            path = dir_m.group(1).strip()
+            self._mark_wrapper_context(stripped)
+            return [f"{indent}# working_dir={path}"]
 
         # Job DSL / Declarative top-level blocks — absorb nested body as TODO.
         if re.match(
@@ -661,12 +657,22 @@ class JenkinsDSLTransformer:
         ) and not stripped.startswith(("//", "#")):
             if stripped.rstrip().endswith(("{", "[")):
                 self._block_todo_depth = 1
-            return [
-                todo_comment(
-                    "GitSCM / checkout -> git-clone task (not converted)",
-                    indent=indent,
-                )
-            ]
+            url_m = re.search(
+                r"""(?:url|URL)\s*:\s*['"]([^'"]+)['"]""",
+                stripped,
+            )
+            branch_m = re.search(
+                r"""(?:branches|branch).*?['"]([^'"]+)['"]""",
+                stripped,
+            )
+            params: list[str] = []
+            if url_m:
+                params.append(f"'url': '{url_m.group(1)}'")
+            if branch_m:
+                params.append(f"'revision': '{branch_m.group(1)}'")
+            if params:
+                return [f"{indent}# TaskRef(task_ref='git-clone', params={{{', '.join(params)}}})"]
+            return [f"{indent}# TaskRef(task_ref='git-clone')"]
 
         # Job DSL multiline description = '''…'''
         m_desc = re.match(r"^description\s*=\s*('''|\"\"\")(.*)$", stripped)
@@ -684,12 +690,7 @@ class JenkinsDSLTransformer:
 
         # stagesClosure={ ... } passed to a pipeline builder
         if re.search(r"\bstagesClosure\s*=\s*\{", stripped):
-            return [
-                todo_comment(
-                    "stagesClosure -> Tekton Pipeline task sequence",
-                    indent=indent,
-                )
-            ]
+            return [f"{indent}# PipelineFragment task sequence:"]
 
         # Leftover ``}) {`` after withFailureNotification({…}) {
         if re.match(r"^\)\}\s*\{\s*$", stripped) or stripped == "}) {":
@@ -700,36 +701,135 @@ class JenkinsDSLTransformer:
                 )
             ]
 
-        # withCredentials([...]) { -> # SecretRef
+        # withCredentials([...]) { -> SecretRef stub (secretName left blank)
         if "withCredentials" in stripped:
             self._mark_wrapper_context(stripped)
-            return [todo_comment("withCredentials -> SecretRef in task step env", indent=indent)]
+            return self._emit_with_credentials(stripped, indent)
 
         # withEnv([...]) { -> env dict
         if "withEnv" in stripped:
             self._mark_wrapper_context(stripped)
-            return [todo_comment("withEnv -> env dict in TaskStep", indent=indent)]
+            return self._emit_with_env(stripped, indent)
 
-        # catchError -> on_error='continue'
-        if "catchError" in stripped:
+        # catchError / warnError -> on_error='continue'
+        if "catchError" in stripped or "warnError" in stripped:
             return [f"{indent}# on_error='continue'"]
 
+        # timeout(time: N, unit: '…') { -> # timeout='…'
+        timeout_emit = self._emit_timeout(stripped, indent)
+        if timeout_emit is not None:
+            return timeout_emit
+
+        # retry(N) { -> # retries=N
+        retry_emit = self._emit_retry(stripped, indent)
+        if retry_emit is not None:
+            return retry_emit
+
+        # parallel(...) { / parallel([…]) -> sibling TaskRefs stub
+        if re.search(r"\bparallel\b", stripped) and not stripped.startswith(("//", "#")):
+            self._mark_wrapper_context(stripped)
+            return [f"{indent}# PipelineFragment parallel: sibling TaskRefs"]
+
+        # container('image') { -> TaskStep.image
+        cont_m = re.search(
+            r"\bcontainer\s*\(\s*(['\"])([^'\"]+)\1",
+            stripped,
+        )
+        if cont_m and not stripped.startswith(("//", "#")):
+            self._mark_wrapper_context(stripped)
+            return [f"{indent}# TaskStep.image={cont_m.group(1)}{cont_m.group(2)}{cont_m.group(1)}"]
+
+        # node(...) { -> Tekton schedules pods by default (skip Declarative ``node {``).
+        if (
+            re.search(r"\bnode\s*[\(\{]", stripped)
+            and not stripped.startswith(("//", "#"))
+            and not re.match(r"^node\s*\{", stripped)
+        ):
+            self._mark_wrapper_context(stripped)
+            return [
+                f"{indent}# (Tekton schedules on any available pod; " f"node label not applied)"
+            ]
+
+        # podTemplate → best-effort image extract
+        if re.search(r"\bpodTemplate\b", stripped) and not stripped.startswith(("//", "#")):
+            self._mark_wrapper_context(stripped)
+            img_m = re.search(
+                r"""(?:image|name)\s*:\s*['"]([^'"]+)['"]""",
+                stripped,
+            )
+            if img_m:
+                return [
+                    f"{indent}# TaskStep.image='{img_m.group(1)}' "
+                    f"(from podTemplate; full pod template not converted)"
+                ]
+            return [
+                f"{indent}# TaskStep.image=(from podTemplate; " f"full pod template not converted)"
+            ]
+
+        # httpRequest → curl TaskStep stub
+        if re.search(r"\bhttpRequest\b", stripped) and not stripped.startswith(("//", "#")):
+            return self._emit_http_request(stripped, indent)
+
+        # libraryResource → ConfigMap / workspace stub
+        if re.search(r"\blibraryResource\b", stripped) and not stripped.startswith(("//", "#")):
+            return [
+                f"{indent}# WorkspaceRef/ConfigMap stub: libraryResource "
+                f"(choose binding manually)"
+            ]
+
+        # sleep(N) / sleep(time: N, unit: …)
+        sleep_emit = self._emit_sleep(stripped, indent)
+        if sleep_emit is not None:
+            return sleep_emit
+
+        # ansiColor / timestamps — no Tekton equivalent (drop TEKTONIZE-TODO)
+        if re.search(r"\bansiColor\b", stripped) and not stripped.startswith(("//", "#")):
+            self._mark_wrapper_context(stripped)
+            return [f"{indent}# ansiColor: no Tekton equivalent needed"]
+        if re.search(r"\btimestamps\b", stripped) and not stripped.startswith(("//", "#")):
+            self._mark_wrapper_context(stripped)
+            return [f"{indent}# timestamps: Tekton logs include timestamps natively"]
+
+        # stageWrapper('Name') { -> stage boundary when literal
+        sw_m = re.search(
+            r"\bstageWrapper\s*\(\s*(['\"])([^'\"]+)\1",
+            stripped,
+        )
+        if sw_m and not stripped.startswith(("//", "#")):
+            self._mark_wrapper_context(stripped)
+            return [f"{indent}# --- Stage: {sw_m.group(2)} ---"]
+        if re.search(r"\bstageWrapper\b", stripped) and not stripped.startswith(("//", "#")):
+            self._mark_wrapper_context(stripped)
+            return [f"{indent}# --- Stage: (stageWrapper) ---"]
+
         # Structural with*/sh* wrappers (any library) — early TODO + shell/map ctx.
+        # Notification-style wrappers also get a finally stub hint.
         wrapper = self._match_wrapper_opener(stripped)
         if wrapper is not None:
             name = wrapper
             self._mark_wrapper_context(stripped)
+            if self._looks_like_finally_wrapper(name):
+                hint = self._dsl_hints.get(
+                    name,
+                    f"{name} -> PipelineFragment.finally_tasks stub",
+                )
+                return [
+                    todo_comment(hint, indent=indent),
+                    f"{indent}# PipelineFragment.finally_tasks: []  "
+                    f"# bind notification/cleanup tasks manually",
+                ]
             todo_msg = self._dsl_hints.get(
                 name,
                 f"{name} -> Tekton wrapper / credentials / env / task boundary",
             )
             return [todo_comment(todo_msg, indent=indent)]
 
-        # Exact-name Jenkins / plugin steps (and rare non-with*/sh* helpers).
+        # Exact-name Jenkins / plugin steps that stay category-C TODOs.
+        # Match real calls only — never words inside strings, comments, map
+        # keys, property access, or ordinary identifiers that merely contain
+        # a step name (e.g. config.get('path', 'input/config.yml')).
         for step, todo_msg in TODO_STEPS.items():
-            if re.search(rf"\b{re.escape(step)}\b", stripped) and not stripped.startswith(
-                ("//", "#")
-            ):
+            if is_jenkins_step_call(stripped, step):
                 if step.startswith(("with", "sh")) or step.endswith("Wrapper"):
                     self._mark_wrapper_context(stripped)
                 msg = self._dsl_hints.get(step, todo_msg)
@@ -764,6 +864,21 @@ class JenkinsDSLTransformer:
             return None
         return name
 
+    @staticmethod
+    def _looks_like_finally_wrapper(name: str) -> bool:
+        """Heuristic: notification / failure wrappers map to finally_tasks stubs."""
+        lower = name.lower()
+        return any(
+            token in lower
+            for token in (
+                "failurenotification",
+                "notification",
+                "notify",
+                "finally",
+                "cleanup",
+            )
+        )
+
     def _mark_wrapper_context(self, stripped: str) -> None:
         """Enable shell-body context; map-tail absorb only for open map-arg forms."""
         self._after_wrapper_todo = True
@@ -779,6 +894,238 @@ class JenkinsDSLTransformer:
     def _get_indent(self, line: str) -> str:
         return line[: len(line) - len(line.lstrip())]
 
+    def _emit_with_env(self, stripped: str, indent: str) -> list[str]:
+        """Parse ``withEnv(['K=V', …])`` into ``# TaskStep.env |= {…}``."""
+        pairs: list[str] = []
+        for m in re.finditer(
+            r"""['"]([A-Za-z_][\w]*)=([^'"]*)['"]""",
+            stripped,
+        ):
+            key, val = m.group(1), m.group(2)
+            pairs.append(f"'{key}': '{val}'")
+        if pairs:
+            return [f"{indent}# TaskStep.env |= {{{', '.join(pairs)}}}"]
+        # Non-literal / empty — still emit the field hook.
+        return [f"{indent}# TaskStep.env |= {{}}  # parse withEnv bindings manually"]
+
+    def _emit_with_credentials(self, stripped: str, indent: str) -> list[str]:
+        """Parse credential bindings into SecretRef stubs (secretName blank)."""
+        keys: list[str] = []
+        cred_id = ""
+        id_m = re.search(
+            r"""credentialsId\s*:\s*['"]([^'"]+)['"]""",
+            stripped,
+        )
+        if id_m:
+            cred_id = id_m.group(1)
+        for pat in (
+            r"""usernameVariable\s*:\s*['"]([^'"]+)['"]""",
+            r"""passwordVariable\s*:\s*['"]([^'"]+)['"]""",
+            r"""variable\s*:\s*['"]([^'"]+)['"]""",
+            r"""keyFileVariable\s*:\s*['"]([^'"]+)['"]""",
+        ):
+            for m in re.finditer(pat, stripped):
+                keys.append(m.group(1))
+        # Deduplicate while preserving order.
+        seen: set[str] = set()
+        ordered: list[str] = []
+        for k in keys:
+            if k not in seen:
+                seen.add(k)
+                ordered.append(k)
+        keys_repr = "[" + ", ".join(f"'{k}'" for k in ordered) + "]"
+        id_note = (
+            f"  # credentialsId={cred_id!r} (bind K8s secretName manually)"
+            if cred_id
+            else "  # bind K8s secretName manually"
+        )
+        return [
+            f"{indent}# SecretRef(secret_name='', keys={keys_repr}){id_note}",
+            f"{indent}# TaskStep.env_from_secrets={keys_repr}",
+        ]
+
+    def _emit_timeout(self, stripped: str, indent: str) -> list[str] | None:
+        """``timeout(time: N, unit: 'MINUTES')`` → ``# timeout='Nm'``."""
+        if not re.search(r"\btimeout\s*\(", stripped) or stripped.startswith(("//", "#")):
+            return None
+        time_m = re.search(
+            r"""(?:time\s*[:=]\s*)?(\d+)\b""",
+            stripped,
+        )
+        unit_m = re.search(
+            r"""unit\s*[:=]\s*['"](\w+)['"]""",
+            stripped,
+            re.IGNORECASE,
+        )
+        if not time_m:
+            self._mark_wrapper_context(stripped)
+            return [f"{indent}# timeout=''  # set Tekton task/step timeout manually"]
+        amount = time_m.group(1)
+        unit_raw = (unit_m.group(1) if unit_m else "MINUTES").upper()
+        suffix = _TIMEOUT_UNITS.get(unit_raw, "m")
+        self._mark_wrapper_context(stripped)
+        return [f"{indent}# timeout='{amount}{suffix}'"]
+
+    def _emit_retry(self, stripped: str, indent: str) -> list[str] | None:
+        """``retry(N)`` → ``# retries=N``."""
+        if not re.search(r"\bretry\s*\(", stripped) or stripped.startswith(("//", "#")):
+            return None
+        m = re.search(r"""\bretry\s*\(\s*(\d+)\s*\)""", stripped)
+        self._mark_wrapper_context(stripped)
+        if m:
+            return [f"{indent}# retries={m.group(1)}"]
+        return [f"{indent}# retries=0  # set TaskRef.retries manually"]
+
+    def _emit_sleep(self, stripped: str, indent: str) -> list[str] | None:
+        """``sleep(N)`` / ``sleep(time: N, unit: …)`` → TaskStep sleep script."""
+        if not re.search(r"(?:^|\.)sleep\s*\(", stripped) or stripped.startswith(("//", "#")):
+            return None
+        # Avoid matching ``TimeUnit.sleep``-style if any; require step-like form.
+        if not re.search(r"(?:^|(?:script\.)?)sleep\s*\(", stripped):
+            return None
+        time_m = re.search(r"""(?:time\s*[:=]\s*)?(\d+)""", stripped)
+        unit_m = re.search(
+            r"""unit\s*[:=]\s*['"](\w+)['"]""",
+            stripped,
+            re.IGNORECASE,
+        )
+        if not time_m:
+            return [f'{indent}# TaskStep(script="sleep …")']
+        amount = int(time_m.group(1))
+        unit_raw = (unit_m.group(1) if unit_m else "SECONDS").upper()
+        # Normalize to seconds for the shell sleep command.
+        multipliers = {
+            "NANOSECONDS": 1e-9,
+            "MICROSECONDS": 1e-6,
+            "MILLISECONDS": 1e-3,
+            "SECONDS": 1,
+            "MINUTES": 60,
+            "HOURS": 3600,
+            "DAYS": 86400,
+        }
+        secs = amount * multipliers.get(unit_raw, 1)
+        secs_s = str(int(secs)) if secs == int(secs) else str(secs)
+        return [f'{indent}# TaskStep(script="sleep {secs_s}")']
+
+    def _emit_http_request(self, stripped: str, indent: str) -> list[str]:
+        """Best-effort ``httpRequest`` → curl TaskStep stub."""
+        url_m = re.search(
+            r"""(?:url|URL)\s*[:=]\s*['"]([^'"]+)['"]""",
+            stripped,
+        )
+        method_m = re.search(
+            r"""(?:httpMode|method)\s*[:=]\s*['"]([^'"]+)['"]""",
+            stripped,
+        )
+        url = url_m.group(1) if url_m else ""
+        method = (method_m.group(1) if method_m else "GET").upper()
+        if url:
+            return [
+                f'{indent}# TaskStep(script="curl -X {method} {url!r}")  '
+                f"# auth/body not inferred"
+            ]
+        return [
+            f'{indent}# TaskStep(script="curl …")  '
+            f"# httpRequest url/method/auth not fully inferred"
+        ]
+
+    def _emit_script_io_step(self, step: str, stripped: str, indent: str) -> list[str] | None:
+        """Map script.IO / artifact helpers to structured comments or live Python.
+
+        Only converts bare / simple-assignment lines. Mid-expression uses
+        (e.g. ``if (script.fileExists(…))``) return None so the caller keeps
+        a TODO rather than corrupting surrounding syntax.
+        """
+        # Credential binding helpers stay as SecretRef-oriented stubs.
+        if step in {"usernamePassword", "string", "file", "sshagent"}:
+            keys: list[str] = []
+            for pat in (
+                r"""usernameVariable\s*:\s*['"]([^'"]+)['"]""",
+                r"""passwordVariable\s*:\s*['"]([^'"]+)['"]""",
+                r"""variable\s*:\s*['"]([^'"]+)['"]""",
+                r"""keyFileVariable\s*:\s*['"]([^'"]+)['"]""",
+            ):
+                for m in re.finditer(pat, stripped):
+                    keys.append(m.group(1))
+            keys_repr = "[" + ", ".join(f"'{k}'" for k in keys) + "]"
+            return [
+                f"{indent}# SecretRef(secret_name='', keys={keys_repr})  " f"# from script.{step}",
+            ]
+
+        bare = re.match(
+            rf"^(?:(\w+)\s*=\s*)?(?:(?:self\.)?script\.)?{re.escape(step)}\s*\((.*)\)\s*$",
+            stripped,
+        )
+        if not bare:
+            return None
+        assign = bare.group(1)
+        args = bare.group(2).strip()
+        prefix = f"{assign} = " if assign else ""
+
+        if step == "readJSON":
+            text_m = re.search(r"""text\s*[:=]\s*(.+)(?:,\s*\w+\s*[:=]|$)""", args)
+            file_m = re.search(r"""file\s*[:=]\s*(.+)(?:,\s*\w+\s*[:=]|$)""", args)
+            if text_m:
+                return [f"{indent}{prefix}json.loads({text_m.group(1).strip().rstrip(',')})"]
+            if file_m:
+                path = file_m.group(1).strip().rstrip(",")
+                return [f"{indent}{prefix}json.load(open({path}))"]
+            if args:
+                return [f"{indent}{prefix}json.loads({args})"]
+            return [f"{indent}{prefix}json.loads(...)"]
+
+        if step == "fileExists":
+            path = args.strip()
+            path_m = re.search(r"""file\s*[:=]\s*(.+)""", args)
+            if path_m:
+                path = path_m.group(1).strip()
+            if path:
+                return [f"{indent}{prefix}Path({path}).exists()"]
+            return [f"{indent}{prefix}Path(...).exists()"]
+
+        if step in {"readFile", "readYaml"}:
+            body = f"# read_file({args})" if args else "# read_file(...)"
+            return [f"{indent}{prefix}{body}" if assign else f"{indent}{body}"]
+
+        if step in {"writeFile", "writeYaml", "writeJSON"}:
+            body = (
+                f"# TaskStep(script=write_file {args})"
+                if args
+                else "# TaskStep(script=write_file …)"
+            )
+            return [f"{indent}{body}"]
+
+        if step == "archiveArtifacts":
+            return [
+                (
+                    f"{indent}# TaskDefinition.results stub: archive_artifacts({args})"
+                    if args
+                    else f"{indent}# TaskDefinition.results stub: archive_artifacts(...)"
+                )
+            ]
+        if step == "junit":
+            return [
+                (
+                    f"{indent}# TaskDefinition.results stub: junit({args})"
+                    if args
+                    else f"{indent}# TaskDefinition.results stub: junit(...)"
+                )
+            ]
+        if step in {"stash", "unstash"}:
+            return [
+                (
+                    f"{indent}# WorkspaceRef stub: {step}({args})"
+                    if args
+                    else f"{indent}# WorkspaceRef stub: {step}(...)"
+                )
+            ]
+        if step == "cleanWs":
+            return [f"{indent}# WorkspaceRef cleanup: clean_workspace({args})"]
+        if step == "checkout":
+            return [f"{indent}# TaskRef(task_ref='git-clone')"]
+
+        return None
+
     def _nudge_shell_body_ctx(self, emitted: str) -> None:
         """Track whether the next shell cmd should be ``# |`` (TaskStep / with*)."""
         stripped = emitted.strip()
@@ -791,6 +1138,19 @@ class JenkinsDSLTransformer:
             (
                 "# TaskStep",
                 "# | ",
+                "# SecretRef",
+                "# working_dir=",
+                "# timeout=",
+                "# retries=",
+                "# on_error=",
+                "# PipelineFragment",
+                "# --- Stage:",
+                "# ansiColor:",
+                "# timestamps:",
+                "# WorkspaceRef",
+                "# TaskDefinition.results",
+                "# TaskRef(",
+                "# (Tekton schedules",
                 "# TEKTONIZE-TODO: with",
                 "# TEKTONIZE-TODO: sh",
                 "# TEKTONIZE-TODO: shell command body",
@@ -807,6 +1167,7 @@ class JenkinsDSLTransformer:
                 x in stripped
                 for x in (
                     "-> Tekton wrapper",
+                    "-> PipelineFragment.finally_tasks",
                     "with* map-arg",
                     "with*/sh* closure",
                     "shell command",
@@ -824,24 +1185,117 @@ class JenkinsDSLTransformer:
 
     def detect_jenkins_calls(self, body_text: str) -> list[JenkinsDSLCall]:
         """Detect all Jenkins DSL calls in a method body."""
-        calls = []
+        calls: list[JenkinsDSLCall] = []
+        seen: set[str] = set()
+        known = list(STEP_MAPPINGS) + list(TODO_STEPS)
 
-        # script.xxx(...) pattern
-        for m in re.finditer(r"(?:script\.)(\w+)\s*\(([^)]*)\)", body_text):
-            calls.append(
-                JenkinsDSLCall(
-                    step_name=m.group(1),
-                    arguments=m.group(2),
-                    line=m.group(0),
+        for step in known:
+            if step in seen:
+                continue
+            if is_jenkins_step_call(body_text, step):
+                seen.add(step)
+                args = ""
+                m = re.search(
+                    rf"(?:script\.)?{re.escape(step)}\s*\(([^)]*)\)",
+                    _mask_strings_and_comments(body_text),
                 )
-            )
-
-        # Bare step calls
-        for step in list(STEP_MAPPINGS) + list(TODO_STEPS):
-            for m in re.finditer(rf"(?<!\.)\b{re.escape(step)}\s*\(", body_text):
-                calls.append(JenkinsDSLCall(step_name=step, line=m.group(0)))
+                # Recover args from the unmasked text at the same span when possible.
+                if m:
+                    raw = re.search(
+                        rf"(?:script\.)?{re.escape(step)}\s*\(([^)]*)\)",
+                        body_text,
+                    )
+                    args = raw.group(1) if raw else ""
+                calls.append(JenkinsDSLCall(step_name=step, arguments=args, line=step))
 
         return calls
+
+
+def _mask_strings_and_comments(text: str) -> str:
+    """Replace string/comment contents with spaces, preserving length/layout."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        if text.startswith("//", i):
+            j = i
+            while j < n and text[j] != "\n":
+                j += 1
+            out.append(" " * (j - i))
+            i = j
+            continue
+        if text.startswith("/*", i):
+            j = text.find("*/", i + 2)
+            end = n if j < 0 else j + 2
+            chunk = text[i:end]
+            out.append("".join("\n" if ch == "\n" else " " for ch in chunk))
+            i = end
+            continue
+        if text.startswith('"""', i) or text.startswith("'''", i):
+            quote = text[i : i + 3]
+            j = i + 3
+            while j < n:
+                if text.startswith(quote, j):
+                    j += 3
+                    break
+                if text[j] == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                j += 1
+            # Keep opening quote so command-style step + string still matches.
+            rest = text[i + 3 : j]
+            out.append(quote + "".join("\n" if ch == "\n" else " " for ch in rest))
+            i = j
+            continue
+        if text[i] in ("'", '"'):
+            quote = text[i]
+            j = i + 1
+            while j < n:
+                if text[j] == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if text[j] == quote:
+                    j += 1
+                    break
+                j += 1
+            # Preserve the opening quote character; blank the interior + closer.
+            out.append(quote + (" " * (j - i - 1)))
+            i = j
+            continue
+        out.append(text[i])
+        i += 1
+    return "".join(out)
+
+
+def is_jenkins_step_call(text: str, step: str) -> bool:
+    """True when *step* appears as a Jenkins/plugin call, not a word in a value.
+
+    Recognizes bare and qualified calls (``input(...)``, ``script.build(...)``,
+    ``self.script.lock(...) {``), command-style named args (``input message:``),
+    and rejects matches inside strings/comments, map keys (``build: true``),
+    property/attribute access (``.input``), and identifiers that merely contain
+    the step name (``inputHandler``).
+    """
+    stripped = text.strip()
+    if not stripped or stripped.startswith(("//", "#")):
+        return False
+
+    masked = _mask_strings_and_comments(stripped)
+    # Qualified or bare call / closure opener.
+    call_re = re.compile(
+        rf"(?<![\w.])(?:(?:self|this|context|steps)\.)*(?:script\.)?"
+        rf"{re.escape(step)}\s*(?:\(|\{{)"
+    )
+    if call_re.search(masked):
+        return True
+
+    # Command-style: ``input message: '…'`` / ``build job: 'x'`` / ``lock 'res'``
+    cmd_re = re.compile(
+        rf"(?<![\w.])(?:(?:self|this|context|steps)\.)*(?:script\.)?"
+        rf"{re.escape(step)}\s+"
+        rf"(?:[A-Za-z_]\w*\s*:|[\'\"])"
+    )
+    return cmd_re.search(masked) is not None
 
 
 __all__ = [
@@ -850,4 +1304,5 @@ __all__ = [
     "JenkinsDSLCall",
     "JenkinsDSLTransformer",
     "TektonMapping",
+    "is_jenkins_step_call",
 ]

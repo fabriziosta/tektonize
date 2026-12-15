@@ -73,6 +73,38 @@ def test_find_shared_library_root(tmp_path: Path) -> None:
     assert find_shared_library_root(groovy) == lib.resolve()
 
 
+def test_converter_resolves_relative_input_dir(tmp_path: Path) -> None:
+    """Unresolved relative input_dir must not flatten outputs to bare filenames."""
+    import os
+
+    lib = tmp_path / "lib"
+    (lib / "src" / "pkg").mkdir(parents=True)
+    (lib / "vars").mkdir()
+    (lib / "src" / "pkg" / "A.groovy").write_text("class A { def x() {} }\n", encoding="utf-8")
+    (lib / "vars" / "A.groovy").write_text("def call() {}\n", encoding="utf-8")
+
+    out = tmp_path / "out"
+    prev = Path.cwd()
+    try:
+        os.chdir(tmp_path)
+        report = Converter(
+            input_dir=Path("lib"),
+            output_dir=out,
+            stage_filter={"05_final"},
+        ).run()
+    finally:
+        os.chdir(prev)
+
+    assert report["succeeded"] == 2
+    final = out / "05_final"
+    assert (final / "src" / "pkg").is_dir() or list(final.rglob("a.py"))
+    rels = [p.relative_to(final).as_posix() for p in final.rglob("*.py") if p.name != "__init__.py"]
+    assert any("src/" in r for r in rels)
+    assert any("vars/" in r for r in rels)
+    # Two ``A.groovy`` files stay distinct after conversion.
+    assert len({r for r in rels if r.endswith("a.py")}) == 2
+
+
 def test_converter_skips_test_files(tmp_path: Path) -> None:
     lib = tmp_path / "lib"
     (lib / "vars").mkdir(parents=True)

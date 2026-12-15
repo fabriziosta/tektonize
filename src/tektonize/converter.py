@@ -23,6 +23,10 @@ from tektonize.discovery import is_test_groovy, iter_groovy_sources
 from tektonize.emitter.formatting import format_python_source
 from tektonize.emitter.python_emitter import PythonEmitter
 from tektonize.markers import GROOVY_COMMENT_MARKER, TODO_MARKER
+from tektonize.operation_issues import (
+    collect_operation_issues_from_python,
+    summarize_operation_issues,
+)
 from tektonize.parser.ast_nodes import GroovySourceFile
 from tektonize.parser.groovy_ast import GroovyParser, normalize_groovy_for_treesitter
 from tektonize.parser.parse_diagnostics import collect_cst_parse_issues
@@ -97,6 +101,8 @@ class FileResult:
     groovy_comment_count: int = 0
     classes_found: list[str] = field(default_factory=list)
     methods_found: int = 0
+    operation_issues: list[dict[str, Any]] = field(default_factory=list)
+    declarative_pipelines: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -111,6 +117,8 @@ class ConversionReport:
     skipped_tests: list[str] = field(default_factory=list)
     total_todo_markers: int = 0
     total_groovy_comments: int = 0
+    total_operation_issues: int = 0
+    operation_issue_summary: dict[str, Any] = field(default_factory=dict)
     file_results: list[FileResult] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     stage_summaries: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -128,6 +136,7 @@ class _FileWork:
     parsed: GroovySourceFile | None = None
     python_source: str | None = None
     skip_remaining: bool = False
+    sanitizer_recoveries: list[dict[str, Any]] = field(default_factory=list)
 
 
 class Converter:
@@ -143,18 +152,22 @@ class Converter:
         progress: bool = False,
         dsl_hints: dict[str, str] | None = None,
         default_image: str | None = None,
+        binding_profile: dict[str, Any] | None = None,
     ) -> None:
-        self.input_dir = input_dir
+        # Resolve so relative --input-dir matches discovery's resolved roots and
+        # _make_file_work can compute stable relative output trees.
+        self.input_dir = input_dir.resolve()
         self.output_dir = output_dir
         self.stage_filter = stage_filter
-        self.single_file = single_file
+        self.single_file = single_file.resolve() if single_file is not None else None
         self.progress = progress
         self.parser = GroovyParser()
-        self.emitter = PythonEmitter(dsl_hints=dsl_hints)
-        if default_image:
-            from tektonize.tekton import task_definition as _task_def
+        self.emitter = PythonEmitter(
+            dsl_hints=dsl_hints, default_image=default_image or "ubuntu:22.04"
+        )
+        from tektonize.tekton.binding_profile import validate_profile
 
-            _task_def.DEFAULT_TASK_IMAGE = default_image
+        self.emitter.binding_profile = validate_profile(binding_profile or {})
         self._stage_timings: dict[str, float] = {}
         # Widest in-progress line seen (for clean ``\r`` clears across stages).
         self._progress_line_width = 0
@@ -222,6 +235,15 @@ class Converter:
         self._run_timed_step(
             "02_typed_ast", lambda: self._batch_02_typed_ast(works, stage_failures)
         )
+        from tektonize.source_manifest import build_source_manifest
+
+        manifest = build_source_manifest(
+            self.input_dir, [(w.relative, w.source, w.parsed) for w in works]
+        )
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        (self.output_dir / "source-manifest.json").write_text(
+            json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
+        )
         self._run_timed_step(
             "03_transformed", lambda: self._batch_03_transformed(works, stage_failures)
         )
@@ -232,6 +254,35 @@ class Converter:
         report.total_todo_markers, report.total_groovy_comments = self._count_markers_in_final(
             works
         )
+        all_issues = self._collect_operation_issues(works)
+        from tektonize.tekton.binding_profile import requirements_template
+
+        requirements = (
+            [
+                requirement
+                for items in self.emitter.library_index.requirements.values()
+                for requirement in items
+            ]
+            if self.emitter.library_index
+            else []
+        )
+        source_requirements = (
+            [
+                item
+                for group in self.emitter.library_index.source_requirements.values()
+                for item in group
+            ]
+            if self.emitter.library_index
+            else []
+        )
+        template = requirements_template(source_requirements)
+        template["source_requirements"] = source_requirements
+        template["requirements"] = requirements
+        (self.output_dir / "binding-requirements.json").write_text(
+            json.dumps(template, indent=2) + "\n", encoding="utf-8"
+        )
+        report.total_operation_issues = len(all_issues)
+        report.operation_issue_summary = summarize_operation_issues(all_issues)
 
         for work in works:
             report.file_results.append(work.result)
@@ -269,17 +320,20 @@ class Converter:
             "errors": report.errors,
             "total_todo_markers": report.total_todo_markers,
             "total_groovy_comments": report.total_groovy_comments,
+            "total_operation_issues": report.total_operation_issues,
+            "operation_issue_summary": report.operation_issue_summary,
             "stage_summaries": report.stage_summaries,
             "stage_timings_seconds": report.stage_timings_seconds,
         }
 
     def _make_file_work(self, groovy_file: Path) -> _FileWork:
+        groovy_resolved = groovy_file.resolve()
         try:
-            relative = groovy_file.relative_to(self.input_dir)
+            relative = groovy_resolved.relative_to(self.input_dir)
         except ValueError:
-            relative = Path(groovy_file.name)
+            relative = Path(groovy_resolved.name)
         return _FileWork(
-            groovy_file=groovy_file,
+            groovy_file=groovy_resolved,
             relative=relative,
             result=FileResult(source_file=str(relative)),
         )
@@ -338,7 +392,7 @@ class Converter:
             if work.skip_remaining:
                 continue
             try:
-                work.source = work.groovy_file.read_text(encoding="utf-8")
+                work.source = work.groovy_file.read_bytes().decode("utf-8")
                 normalized = normalize_groovy_for_treesitter(work.source)
                 raw_tree = self.parser.get_raw_tree(work.source)
                 parse_issues = collect_cst_parse_issues(raw_tree, normalized)
@@ -373,7 +427,9 @@ class Converter:
             if work.skip_remaining:
                 continue
             try:
-                parsed = self.parser.parse_file(work.groovy_file)
+                # Parse the same bytes pinned by source-manifest.json, even if
+                # the input checkout changes while conversion is running.
+                parsed = self.parser.parse_source(work.source, str(work.groovy_file))
                 work.parsed = parsed
                 typed_ast = self._source_file_to_dict(parsed)
                 if parsed.used_fallback:
@@ -407,12 +463,79 @@ class Converter:
     ) -> None:
         """Stage 3: write transform summary JSON (emit applies transformers)."""
         del stage_failures  # no stage-3 hard errors today
+        from tektonize.transformer.library_index import build_library_index
+
+        self.emitter.library_index = build_library_index(
+            [w.parsed for w in works if w.parsed is not None and not w.skip_remaining]
+        )
+        self.emitter.library_index.binding_profile = self.emitter.binding_profile
+        for work in works:
+            if work.parsed is not None and not work.skip_remaining:
+                parsed = work.parsed
+                for cls in parsed.classes:
+                    for method in cls.methods:
+                        self.emitter.library_index.analyze(
+                            (parsed.package + "." if parsed.package else "") + cls.name,
+                            method,
+                            self.emitter.default_image,
+                        )
+                for method in parsed.top_level_methods:
+                    self.emitter.library_index.analyze(
+                        "vars:" + Path(parsed.file_path).stem, method, self.emitter.default_image
+                    )
+                work.result.declarative_pipelines = [
+                    {
+                        "name": model.name,
+                        "structure_status": (
+                            "partial"
+                            if any(
+                                d["reason_code"] == "declarative_structure"
+                                for d in model.diagnostics
+                            )
+                            else "captured"
+                        ),
+                        "execution_status": model.execution.get("status", "blocked"),
+                        "execution_mode": model.execution.get("mode"),
+                        "execution_blockers": model.execution.get("blockers", []),
+                        "dependencies": model.dependencies,
+                        "stage_bodies_supported": sum(
+                            s["status"] == "supported" for s in model.stages
+                        ),
+                        "stage_bodies_total": len(model.stages),
+                        "diagnostics": model.diagnostics,
+                    }
+                    for method in [
+                        *parsed.top_level_methods,
+                        *(m for c in parsed.classes for m in c.methods),
+                    ]
+                    if (model := self.emitter.library_index.declarative.get(id(method))) is not None
+                ]
         if not self._should_write_stage("03_transformed"):
             return
         for work in works:
             if work.skip_remaining or work.parsed is None:
                 continue
             parsed = work.parsed
+            from tektonize.transformer.operations import (
+                ops_summary,
+            )
+
+            lowered: list[dict[str, Any]] = []
+            for cls in parsed.classes:
+                for method in cls.methods:
+                    ops = self.emitter.library_index.analyses.get(id(method))
+                    if ops:
+                        lowered.append(
+                            {
+                                "class": cls.name,
+                                "method": method.name,
+                                "ops": ops_summary(ops),
+                            }
+                        )
+            for method in parsed.top_level_methods:
+                ops = self.emitter.library_index.analyses.get(id(method))
+                if ops:
+                    lowered.append({"class": "", "method": method.name, "ops": ops_summary(ops)})
             self._write_intermediate(
                 "03_transformed",
                 work.relative,
@@ -421,6 +544,16 @@ class Converter:
                     "classes": [c.name for c in parsed.classes],
                     "imports": len(parsed.imports),
                     "top_level_methods": [m.name for m in parsed.top_level_methods],
+                    "lowered_operations": lowered,
+                    "declarative_pipelines": [
+                        model.to_dict()
+                        for method in [
+                            *parsed.top_level_methods,
+                            *(m for c in parsed.classes for m in c.methods),
+                        ]
+                        if (model := self.emitter.library_index.declarative.get(id(method)))
+                        is not None
+                    ],
                 },
                 ".json",
             )
@@ -444,6 +577,7 @@ class Converter:
                 work.skip_remaining = True
                 continue
 
+            work.sanitizer_recoveries = list(self.emitter.sanitizer_recoveries)
             work.python_source = python_source
             py_relative = self._groovy_to_python_path(work.relative)
             work.result.output_file = str(py_relative)
@@ -509,6 +643,89 @@ class Converter:
                 work.result.todo_count = todo
                 work.result.groovy_comment_count = groovy
         return total_todo, total_groovy
+
+    def _collect_operation_issues(self, works: list[_FileWork]) -> list:
+        """Scan ``05_final`` Python for structured operation issues per file."""
+        from tektonize.operation_issues import OperationIssue
+
+        final_dir = self.output_dir / "05_final"
+        if not final_dir.exists():
+            return []
+
+        by_output = {
+            w.result.output_file: w for w in works if w.result.output_file and not w.skip_remaining
+        }
+        all_issues: list[OperationIssue] = []
+        for py_path in sorted(final_dir.rglob("*.py")):
+            if py_path.name == "__init__.py":
+                continue
+            rel = str(py_path.relative_to(final_dir))
+            text = py_path.read_text(encoding="utf-8")
+            work = by_output.get(rel)
+            source_file = work.result.source_file if work is not None else rel
+            issues = collect_operation_issues_from_python(
+                text,
+                source_file=source_file,
+                output_file=rel,
+            )
+            if work is not None and work.parsed is not None:
+                from tektonize.operation_issues import source_operation_issues
+                from tektonize.transformer.name_converter import camel_to_snake
+
+                methods = [
+                    (cls.name, m)
+                    for cls in work.parsed.classes
+                    for m in [*cls.methods, *getattr(cls, "constructors", [])]
+                ]
+                methods.extend(("", m) for m in work.parsed.top_level_methods)
+                for issue in issues:
+                    matches = [
+                        (owner, m)
+                        for owner, m in methods
+                        if camel_to_snake(m.name) == issue.owning_method
+                        or (m.is_constructor and issue.owning_method == "__init__")
+                        or (
+                            m.name == "call"
+                            and issue.owning_method
+                            == camel_to_snake(Path(work.parsed.file_path).stem)
+                        )
+                    ]
+                    if len(matches) == 1:
+                        owner, method = matches[0]
+                        issue.owning_method = (owner + "." if owner else "") + method.name
+                        issue.start_line = method.original_location.start_line
+                        issue.end_line = method.original_location.end_line
+                        issue.extras["span_kind"] = "source_method"
+                        if issue.reason_code == "operation_blocked" and self.emitter.library_index:
+                            issue.unresolved_dependency = self.emitter.library_index.errors.get(
+                                id(method), ""
+                            )
+                    else:
+                        issue.extras["span_kind"] = "unavailable"
+                if self.emitter.library_index:
+                    issues.extend(
+                        source_operation_issues(
+                            work.parsed, self.emitter.library_index, rel, source_file
+                        )
+                    )
+                for recovery in work.sanitizer_recoveries:
+                    issues.append(
+                        OperationIssue(
+                            reason_code="sanitizer_recovery",
+                            disposition="sanitizer_recovery",
+                            source_file=source_file,
+                            output_file=rel,
+                            message=recovery["message"],
+                            owning_method=recovery.get("owning_method", ""),
+                            start_line=recovery.get("start_line", 0),
+                            end_line=recovery.get("end_line", 0),
+                            extras=recovery,
+                        )
+                    )
+            if work is not None:
+                work.result.operation_issues = [i.to_dict() for i in issues]
+            all_issues.extend(issues)
+        return all_issues
 
     def _check_final_compile(
         self,

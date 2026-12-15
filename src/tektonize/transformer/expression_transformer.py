@@ -286,8 +286,14 @@ class ExpressionTransformer:
         ``lhs = (a if cond else b)`` so the ``=`` is not swallowed into the
         condition (which produced invalid ``a if lhs = cond else b``).
 
+        Return forms ``return cond ? a : b`` become
+        ``return (a if cond else b)`` so ``return`` is not pulled into the
+        Python condition (which produced ``a if return cond else b``).
+
         Skips arms that contain typed decls / ``return`` / block braces — those
         become ``# TEKTONIZE-TODO: ternary-with-decls`` in MethodTransformer.
+        Nested ternaries and arms with literal ``?``/``:`` outside strings are
+        left as ``__TEKTONIZE_TERNARY_TODO__`` when they cannot be parsed safely.
         """
         # Elvis (?:) is handled separately; skip lines that only use elvis.
         if "?" not in text:
@@ -315,25 +321,109 @@ class ExpressionTransformer:
                 return None, cond
             return lhs, real
 
-        def repl(match: re.Match[str]) -> str:
-            cond = match.group(1).strip()
-            then_expr = match.group(2).strip()
-            else_expr = match.group(3).strip()
-            lhs, real_cond = _split_assign_cond(cond)
+        def _split_return_prefix(cond: str) -> tuple[bool, str]:
+            """If ``cond`` starts with ``return``, peel it off the real condition."""
+            m = re.match(r"^return\b\s*(.*)$", cond)
+            if not m:
+                return False, cond
+            rest = m.group(1).strip()
+            return (True, rest) if rest else (False, cond)
+
+        def _parse_ternary_line(line: str) -> str | None:
+            """Parse one line's outermost ternary; None if unsupported/nested."""
+            # Find the first ``?`` that is not Elvis/safe-nav and not in a string.
+            q = self._find_ternary_question(line)
+            if q < 0:
+                return None
+            colon = self._find_ternary_colon(line, q + 1)
+            if colon < 0:
+                return None
+            # Nested ``?`` after this one (outside strings) → unsupported.
+            if self._find_ternary_question(line[colon + 1 :]) >= 0:
+                cond_preview = line[:q].strip()
+                return f"__TEKTONIZE_TERNARY_TODO__({cond_preview!r})"
+            if self._find_ternary_question(line[q + 1 : colon]) >= 0:
+                cond_preview = line[:q].strip()
+                return f"__TEKTONIZE_TERNARY_TODO__({cond_preview!r})"
+
+            cond = line[:q].strip()
+            then_expr = line[q + 1 : colon].strip()
+            else_expr = line[colon + 1 :].strip()
+            if not cond or not then_expr or not else_expr:
+                return None
+
+            is_return, cond_after_return = _split_return_prefix(cond)
+            lhs, real_cond = _split_assign_cond(cond_after_return if is_return else cond)
             if _arm_is_complex(then_expr) or _arm_is_complex(else_expr):
-                # Sentinel for MethodTransformer (not valid Python on purpose).
                 return f"__TEKTONIZE_TERNARY_TODO__({real_cond!r})"
             body = f"({then_expr} if {real_cond} else {else_expr})"
+            if is_return:
+                if lhs is not None:
+                    # Extremely rare ``return lhs = cond ? a : b`` — keep assign form.
+                    return f"return {lhs} = {body}"
+                return f"return {body}"
             if lhs is not None:
                 return f"{lhs} = {body}"
             return f"{then_expr} if {real_cond} else {else_expr}"
 
-        # Match per line; elvis (?:) and safe-nav (?.) are already rewritten above.
-        return re.sub(
-            r"([^\n]+?)(?<!\?)\?(?![?.])\s*([^\n]+?)\s*:\s*([^\n]+)",
-            repl,
-            text,
-        )
+        lines = text.split("\n")
+        out: list[str] = []
+        for line in lines:
+            if "?" not in line:
+                out.append(line)
+                continue
+            parsed = _parse_ternary_line(line)
+            out.append(parsed if parsed is not None else line)
+        return "\n".join(out)
+
+    @classmethod
+    def _find_ternary_question(cls, text: str) -> int:
+        """Index of first ternary ``?`` outside strings/comments, or -1."""
+        i = 0
+        n = len(text)
+        while i < n:
+            if cls._at_string_or_comment(text, i):
+                i = cls._skip_string_or_comment(text, i)
+                continue
+            ch = text[i]
+            if ch == "?":
+                prev = text[i - 1] if i > 0 else ""
+                nxt = text[i + 1] if i + 1 < n else ""
+                # Skip Elvis ``?:`` and safe-nav ``?.`` / ``??``.
+                if prev != "?" and nxt not in ".?:":
+                    return i
+            i += 1
+        return -1
+
+    @classmethod
+    def _find_ternary_colon(cls, text: str, start: int) -> int:
+        """Index of matching ternary ``:`` after *start*, outside strings, or -1."""
+        i = start
+        n = len(text)
+        depth_paren = depth_bracket = depth_brace = 0
+        while i < n:
+            if cls._at_string_or_comment(text, i):
+                i = cls._skip_string_or_comment(text, i)
+                continue
+            ch = text[i]
+            if ch == "(":
+                depth_paren += 1
+            elif ch == ")":
+                depth_paren = max(0, depth_paren - 1)
+            elif ch == "[":
+                depth_bracket += 1
+            elif ch == "]":
+                depth_bracket = max(0, depth_bracket - 1)
+            elif ch == "{":
+                depth_brace += 1
+            elif ch == "}":
+                depth_brace = max(0, depth_brace - 1)
+            elif ch == ":" and depth_paren == 0 and depth_bracket == 0 and depth_brace == 0:
+                # Skip map-entry ``key:`` / kwarg ``name:`` by requiring the
+                # colon to be the ternary separator (preceded by then-expr).
+                return i
+            i += 1
+        return -1
 
     def _transform_regex_match(self, text: str) -> str:
         """Convert ``x ==~ /pattern/`` / ``x ==~ "…"`` to ``re.match(…)``."""
@@ -852,7 +942,30 @@ class ExpressionTransformer:
             r"next((x for x in \1 if ",
             result,
         )
-        # collectEntries { … } — sentinel for MethodTransformer single TODO
+
+        # Simple collectEntries { k, v -> [(k): v] } / { k, v -> [k, v] }
+        # → dict comprehension. Complex / multiline keep a MethodTransformer sentinel.
+        def _collect_entries_simple(m: re.Match[str]) -> str:
+            recv = m.group(1)
+            body = m.group(2).strip()
+            # ``k, v -> [(k): v]`` / ``k, v -> [k, v]`` / ``k, v -> [(k): transform(v)]``
+            simple = re.match(
+                r"^(?:(?:def|String|Object)\s+)?(\w+)\s*,\s*"
+                r"(?:(?:def|String|Object)\s+)?(\w+)\s*->\s*"
+                r"(?:\[\s*\(\s*\1\s*\)\s*:\s*(.+)\s*\]|\[\s*\1\s*,\s*(.+)\s*\])\s*$",
+                body,
+            )
+            if simple:
+                k, v = simple.group(1), simple.group(2)
+                rhs = (simple.group(3) or simple.group(4) or v).strip()
+                return f"{{{k}: {rhs} for {k}, {v} in {recv}.items()}}"
+            return m.group(0)  # leave for sentinel pass below
+
+        result = re.sub(
+            r"(\w[\w.]*)\.collectEntries\s*\{\s*([^}]+)\}",
+            _collect_entries_simple,
+            result,
+        )
         result = re.sub(
             r"(\w[\w.]*)\.collectEntries\s*\{",
             r"__TEKTONIZE_COLLECT_ENTRIES__(\1){{",

@@ -13,7 +13,7 @@ from tektonize.transformer.jenkins_dsl_transformer import JenkinsDSLTransformer
 
 def test_load_dsl_hints_yaml(tmp_path: Path) -> None:
     path = tmp_path / "hints.yaml"
-    path.write_text("withFoo: \"withFoo -> custom message\"\n", encoding="utf-8")
+    path.write_text('withFoo: "withFoo -> custom message"\n', encoding="utf-8")
     assert load_dsl_hints(path) == {"withFoo": "withFoo -> custom message"}
 
 

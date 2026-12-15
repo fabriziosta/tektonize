@@ -32,22 +32,48 @@ from tektonize.transformer.jenkins_bindings import (
 )
 from tektonize.transformer.jenkins_dsl_transformer import JenkinsDSLTransformer
 from tektonize.transformer.method_transformer import MethodTransformer
+from tektonize.transformer.operations import (
+    captured_refs,
+    emit_task_factory_lines,
+    ops_summary,
+)
 from tektonize.transformer.type_mapper import TypeMapper
 
 
 class PythonEmitter:
     """Generate Python source code from transformed Groovy AST."""
 
-    def __init__(self, dsl_hints: dict[str, str] | None = None) -> None:
+    def __init__(
+        self, dsl_hints: dict[str, str] | None = None, default_image: str = "ubuntu:22.04"
+    ) -> None:
+        from tektonize.transformer.library_index import LibraryIndex
+
+        self.library_index: LibraryIndex | None = None
+        self.default_image = default_image
         self.type_mapper = TypeMapper()
         self.class_transformer = ClassTransformer(self.type_mapper)
         self.method_transformer = MethodTransformer()
         self.expr_transformer = ExpressionTransformer()
         self.jenkins_transformer = JenkinsDSLTransformer(dsl_hints=dsl_hints)
+        self._pending_factories: list[list[str]] = []
+        self._needs_task_imports = False
+        self._operation_summaries: list[dict] = []
+        self.sanitizer_recoveries: list[dict] = []
+        self.binding_profile: dict = {}
 
     def emit_file(self, source_file: GroovySourceFile) -> str:
         """Emit a complete Python file from a parsed Groovy source file."""
         sections: list[str] = []
+        self._pending_factories = []
+        self._needs_task_imports = False
+        self._operation_summaries = []
+        self.sanitizer_recoveries = []
+
+        if self.library_index is None:
+            from tektonize.transformer.library_index import build_library_index
+
+            self.library_index = build_library_index([source_file])
+        self._source_file = source_file
 
         # Header
         sections.append(f'"""Converted from {source_file.file_path}."""')
@@ -80,6 +106,60 @@ class PythonEmitter:
         if param_names:
             all_extra_imports.append("from tektonize.tekton import ParamSchema")
 
+        # Pre-scan for shell factories so imports are known before writing them.
+        for cls in source_file.classes:
+            for method in list(cls.methods) + list(getattr(cls, "constructors", []) or []):
+                if method.is_constructor:
+                    continue
+                ops = self.library_index.analyze(
+                    (source_file.package + "." if source_file.package else "") + cls.name,
+                    method,
+                    self.default_image,
+                )
+                if ops:
+                    self._needs_task_imports = True
+                    self._operation_summaries.append(
+                        {
+                            "class": cls.name,
+                            "method": method.name,
+                            "ops": ops_summary(ops),
+                        }
+                    )
+
+        for method in source_file.top_level_methods:
+            from pathlib import Path
+
+            self.library_index.analyze(
+                "vars:" + Path(source_file.file_path).stem, method, self.default_image
+            )
+
+        declaratives = [
+            self.library_index.declarative[id(method)]
+            for method in [
+                *source_file.top_level_methods,
+                *(m for cls in source_file.classes for m in cls.methods),
+            ]
+            if id(method) in self.library_index.declarative
+        ]
+        if declaratives:
+            all_extra_imports.append(
+                "from tektonize.tekton.declarative_pipeline import DeclarativePipeline"
+            )
+            all_extra_imports.append("from tektonize.tekton import ParamSchema")
+            for model in declaratives:
+                param_names = sorted(set(param_names) | set(model.param_schema.required))
+            # A structure-only module must not import unconverted library objects
+            # merely to inspect source references stored as data.
+            if not source_file.classes and len(declaratives) == len(source_file.top_level_methods):
+                import_result.stdlib_imports = []
+                import_result.third_party_imports = []
+                import_result.local_imports = []
+
+        if self._needs_task_imports:
+            all_extra_imports.append(
+                "from tektonize.tekton.task_definition import TaskDefinition, TaskStep"
+            )
+
         import_result.extra_imports = sorted(set(all_extra_imports))
 
         # Write imports
@@ -93,18 +173,28 @@ class PythonEmitter:
                 "# Jenkins params.* names harvested as unbound ParamSchema "
                 "(values are never substituted)."
             )
-            sections.append(format_param_schema_assignment(ParamSchema(required=param_names)))
+            schema = ParamSchema(required=param_names)
+            if declaratives:
+                schema.declarations = [
+                    d for model in declaratives for d in model.parameter_declarations
+                ]
+            sections.append(format_param_schema_assignment(schema))
             sections.append("")
 
         # Write classes
-        for py_cls in py_classes:
+        for cls, py_cls in zip(source_file.classes, py_classes, strict=False):
             sections.append("")
-            sections.extend(self._emit_class(py_cls))
+            sections.extend(self._emit_class(py_cls, groovy_class=cls))
 
         # Write top-level methods (vars/ entry points)
         for method in source_file.top_level_methods:
             sections.append("")
             sections.extend(self._emit_top_level_method(method, source_file))
+
+        # Module-level task factories for shell-only methods.
+        for factory_lines in self._pending_factories:
+            sections.append("")
+            sections.extend(factory_lines)
 
         # Add trailing newline
         sections.append("")
@@ -140,7 +230,18 @@ class PythonEmitter:
                 chunks.append(method.body_text)
         return "\n".join(chunks)
 
-    def _emit_class(self, py_cls: PythonClass) -> list[str]:
+    def _emit_class(self, py_cls: PythonClass, groovy_class: object | None = None) -> list[str]:
+        """Emit a class; *groovy_class* enables shell-factory lowering from MethodDecls."""
+        self._current_groovy_methods = {}
+        if groovy_class is not None:
+            from tektonize.transformer.name_converter import camel_to_snake
+
+            for gm in list(getattr(groovy_class, "methods", []) or []):
+                self._current_groovy_methods[camel_to_snake(gm.name)] = gm
+            self._current_groovy_class_name = getattr(groovy_class, "name", "") or ""
+        else:
+            self._current_groovy_class_name = py_cls.name
+
         lines: list[str] = []
 
         # Decorators
@@ -276,12 +377,109 @@ class PythonEmitter:
 
         # Signature
         params_str = self._format_params(m.params)
+        groovy_method = getattr(self, "_current_groovy_methods", {}).get(m.name)
+        if (
+            self.library_index
+            and groovy_method
+            and id(groovy_method) in self.library_index.declarative
+        ):
+            model = self.library_index.declarative[id(groovy_method)]
+            inspection_params = ", ".join(
+                p.name if p.name == "self" else p.name + "=None" for p in m.params
+            )
+            lines.append(f"    def {m.name}({inspection_params}):")
+            lines.append(
+                "        # TEKTONIZE-TODO: Declarative lifecycle remains structural; stage bodies are explicit opt-in."
+            )
+            lines.append(f"        return DeclarativePipeline.from_dict({model.to_dict()!r})")
+            return lines
+        factory_ops = None
+        if groovy_method is not None and m.name != "__init__":
+            factory_ops = (
+                self.library_index.analyses.get(id(groovy_method)) if self.library_index else None
+            )
+
+        pure_ops = (
+            self.library_index.pure_analyses.get(id(groovy_method))
+            if self.library_index and groovy_method
+            else None
+        )
+        if pure_ops and groovy_method:
+            from tektonize.transformer.name_converter import convert_identifier
+            from tektonize.transformer.operations import ops_summary
+
+            arguments = {p.name: convert_identifier(p.name) for p in groovy_method.parameters}
+            for ref in sorted(captured_refs(pure_ops)):
+                if ref.startswith(("this.", "self.")):
+                    arguments[ref] = "self." + ".".join(
+                        convert_identifier(part) for part in ref.split(".")[1:]
+                    )
+            bindings = (
+                "{" + ", ".join(repr(key) + ": " + value for key, value in arguments.items()) + "}"
+            )
+            return [
+                f"    def {m.name}({params_str}):",
+                "        from tektonize.transformer.pure_executor import evaluate_pure",
+                f"        return evaluate_pure({ops_summary(pure_ops)!r}, {bindings})",
+            ]
+
+        if factory_ops is not None and groovy_method is not None:
+            from tektonize.transformer.name_converter import convert_identifier
+            from tektonize.transformer.operations import factory_method_name
+
+            gm = groovy_method
+            return_hint = ""
+            lines.append(f"    def {m.name}({params_str}){return_hint}:")
+            if m.docstring:
+                lines.extend(format_docstring(m.docstring, indent_level=2))
+            groovy_params = [
+                p.source_name or p.name
+                for p in m.params
+                if p.name != "self" and (p.source_name or p.name)
+            ]
+            py_params = [convert_identifier(p) for p in groovy_params]
+            captures = sorted(
+                r for r in captured_refs(factory_ops) if r.startswith(("this.", "self."))
+            )
+            py_params.extend(
+                "self." + ".".join(convert_identifier(part) for part in ref.split(".")[1:])
+                for ref in captures
+            )
+            fname = factory_method_name(gm.name, self._current_groovy_class_name)
+            call_args = ", ".join(py_params)
+            lines.append(f"        return {fname}({call_args})")
+            self._pending_factories.append(
+                emit_task_factory_lines(
+                    factory_ops,
+                    method_name=gm.name,
+                    class_name=getattr(self, "_current_groovy_class_name", "") or "",
+                    param_names=groovy_params,
+                    image=self.default_image,
+                    binding_profile=self.binding_profile,
+                )
+            )
+            self._needs_task_imports = True
+            return lines
+
         return_hint = f" -> {m.return_type}" if m.return_type else ""
         lines.append(f"    def {m.name}({params_str}){return_hint}:")
 
         # Docstring
         if m.docstring:
             lines.extend(format_docstring(m.docstring, indent_level=2))
+
+        # Unsupported operations cannot leave executable dependent statements behind.
+        if groovy_method is not None and self._blocked_operation(groovy_method):
+            reason = (
+                self.library_index.errors.get(id(groovy_method), "unsupported operation")
+                if self.library_index
+                else "unsupported operation"
+            )
+            lines.append(
+                "        # TEKTONIZE-TODO: operation_blocked: " + reason.replace("\n", " ")
+            )
+            lines.append("        raise NotImplementedError(" + repr(reason) + ")")
+            return lines
 
         # Body
         if m.raw_body:
@@ -312,6 +510,47 @@ class PythonEmitter:
             fname = source_file.file_path.split("/")[-1].replace(".groovy", "")
             name = camel_to_snake(fname)
 
+        if self.library_index and id(method) in self.library_index.declarative:
+            model = self.library_index.declarative[id(method)]
+            # Arguments remain source contract metadata until full lifecycle
+            # lowering can account for preamble and shared state. Do not bind them.
+            from tektonize.transformer.name_converter import convert_identifier
+
+            # Inspection must never evaluate a source default or require an
+            # unconverted custom type just to import the structural model.
+            params = ", ".join(convert_identifier(p.name) + "=None" for p in method.parameters)
+            return [
+                f"def {name}({params}):",
+                "    # TEKTONIZE-TODO: Declarative lifecycle remains structural; stage bodies are explicit opt-in.",
+                f"    return DeclarativePipeline.from_dict({model.to_dict()!r})",
+            ]
+
+        ops = self.library_index.analyses.get(id(method)) if self.library_index else None
+        if ops:
+            from tektonize.transformer.name_converter import convert_identifier
+            from tektonize.transformer.operations import factory_method_name
+
+            params = self._format_groovy_params(method.parameters)
+            prefix = "vars_" + name
+            args = ", ".join(convert_identifier(p.name) for p in method.parameters)
+            lines.extend(
+                [
+                    f"def {name}({params}):",
+                    f"    return {factory_method_name(method.name, prefix)}({args})",
+                ]
+            )
+            self._pending_factories.append(
+                emit_task_factory_lines(
+                    ops,
+                    method_name=method.name,
+                    class_name=prefix,
+                    param_names=[p.name for p in method.parameters],
+                    image=self.default_image,
+                    binding_profile=self.binding_profile,
+                )
+            )
+            return lines
+
         params = self._format_groovy_params(method.parameters)
         lines.append(f"def {name}({params}):")
 
@@ -320,6 +559,16 @@ class PythonEmitter:
             doc = self.class_transformer._clean_javadoc(method.javadoc)
             if doc:
                 lines.extend(format_docstring(doc))
+
+        if self._blocked_operation(method):
+            reason = (
+                self.library_index.errors.get(id(method), "unsupported operation")
+                if self.library_index
+                else "unsupported operation"
+            )
+            lines.append("    # TEKTONIZE-TODO: operation_blocked: " + reason.replace("\n", " "))
+            lines.append("    raise NotImplementedError(" + repr(reason) + ")")
+            return lines
 
         # Body
         if method.body_text:
@@ -330,6 +579,51 @@ class PythonEmitter:
             lines.append("    pass")
 
         return lines
+
+    def _blocked_operation(self, method: MethodDecl) -> bool:
+        from tektonize.parser.operation_syntax import UnsupportedSyntax, tokens
+
+        if not self.library_index or id(method) not in self.library_index.errors:
+            return False
+        if any(
+            word in self.library_index.errors[id(method)]
+            for word in (
+                "receiver",
+                "dynamic parameter call",
+                "ambiguous constructor",
+                "ambiguous or dynamic wrapper",
+            )
+        ):
+            return True
+        if any(
+            detail.get("dependency_chain")
+            for detail in self.library_index.blockers.get(id(method), [])
+        ):
+            return True
+        names = {
+            "sh",
+            "withEnv",
+            "withCredentials",
+            "dir",
+            "readFile",
+            "writeFile",
+            "fileExists",
+            "readJSON",
+            "writeJSON",
+            "readYaml",
+            "writeYaml",
+            "parallel",
+            "retry",
+            "timeout",
+            "container",
+            "podTemplate",
+        }
+        names -= {m.name for m in getattr(self, "_current_groovy_methods", {}).values()}
+        try:
+            ts = tokens(method.original_body_text or method.body_text)
+            return any(t.kind != "string" and t.text in names for t in ts)
+        except UnsupportedSyntax:
+            return True
 
     def _indent_body_lines(self, body_lines: list[str], *, base: str) -> list[str]:
         """Re-indent transformed body lines, preserving relative indentation."""
@@ -362,6 +656,32 @@ class PythonEmitter:
         # Join unfinished call/map/if-header spans so line-oriented transformers
         # do not see mid-``(`` / mid-``{`` fragments (triple-quotes preserved).
         spanned = join_open_spans(unwrapped)
+        # Protect lexically resolved local methods/closures from DSL matching.
+        from tektonize.parser.operation_syntax import UnsupportedSyntax, tokens
+        from tektonize.transformer.name_converter import convert_identifier
+
+        replacements = {}
+        local_names = {gm.name for gm in getattr(self, "_current_groovy_methods", {}).values()}
+        local_names.update(param_names or [])
+        try:
+            ts = tokens(spanned)
+            edits = []
+            for i, token in enumerate(ts[:-1]):
+                if (
+                    token.kind != "string"
+                    and token.text in local_names
+                    and ts[i + 1].text == "("
+                    and (i == 0 or ts[i - 1].text != ".")
+                ):
+                    placeholder = "tektonize_local_" + convert_identifier(token.text)
+                    replacements[placeholder] = (
+                        "" if token.text in (param_names or []) else "self."
+                    ) + convert_identifier(token.text)
+                    edits.append((token.start, token.end, placeholder))
+            for start, end, replacement in reversed(edits):
+                spanned = spanned[:start] + replacement + spanned[end:]
+        except UnsupportedSyntax:
+            pass
         # First apply expression-level transforms
         transformed = self.expr_transformer.transform(spanned)
         # Then apply Jenkins DSL transforms
@@ -373,6 +693,8 @@ class PythonEmitter:
             param_names=param_names,
             rename_source=rename_source,
         )
+        for old, new in replacements.items():
+            lines = [line.replace(old, new) for line in lines]
         return lines
 
     def _format_params(self, params: list[PythonParam]) -> str:
@@ -414,6 +736,99 @@ class PythonEmitter:
     # Post-emit compile-and-fix sanitizer
     # ------------------------------------------------------------------
 
+    def _record_sanitizer(
+        self, source: str, line: int, message: str, original: str, category: str = "syntax_error"
+    ) -> None:
+        """Map generated repair sites back to their source owner; never invent source lines."""
+        from tektonize.transformer.name_converter import convert_identifier
+
+        owner = method_name = ""
+        for text in source.splitlines()[:line]:
+            cls = re.match(r"^class ([A-Za-z_]\w*)", text)
+            method_match = re.match(r"^(    )?def ([A-Za-z_]\w*)\(", text)
+            if cls:
+                owner, method_name = cls[1], ""
+            if method_match:
+                if method_match[1] is None:
+                    owner = ""
+                method_name = method_match[2]
+        parsed = getattr(self, "_source_file", None)
+        candidates: list[tuple[str, MethodDecl]] = []
+        if parsed:
+            for cls in parsed.classes:
+                if cls.name != owner:
+                    continue
+                candidates.extend(
+                    (cls.name, candidate)
+                    for candidate in [*cls.methods, *getattr(cls, "constructors", [])]
+                    if convert_identifier(candidate.name) == method_name
+                    or (candidate.is_constructor and method_name == "__init__")
+                )
+            if not owner:
+                candidates.extend(
+                    ("", candidate)
+                    for candidate in parsed.top_level_methods
+                    if convert_identifier(candidate.name) == method_name
+                    or (
+                        candidate.name == "call"
+                        and convert_identifier(
+                            parsed.file_path.split("/")[-1].removesuffix(".groovy")
+                        )
+                        == method_name
+                    )
+                )
+        if not candidates and parsed:
+            candidates = [
+                (cls.name, candidate)
+                for cls in parsed.classes
+                for candidate in cls.methods
+                if method_name in {candidate.name, convert_identifier(candidate.name)}
+            ]
+        record = {
+            "output_line": line,
+            "message": message,
+            "source": original,
+            "category": category,
+            "span_kind": "unavailable",
+            "owning_method": (owner + "." if owner else "") + method_name,
+        }
+        if len(candidates) == 1:
+            class_name, method = candidates[0]
+            record.update(
+                owning_method=(class_name + "." if class_name else "") + method.name,
+                start_line=method.original_location.start_line,
+                end_line=method.original_location.end_line,
+                span_kind="source_method",
+                original_body=method.original_body_text,
+            )
+        elif parsed and owner:
+            cls = next((item for item in parsed.classes if item.name == owner), None)
+            if cls:
+                record.update(
+                    start_line=cls.location.start_line,
+                    end_line=cls.location.end_line,
+                    span_kind="source_class",
+                )
+        record["root_cause"] = (
+            "interpolation"
+            if "f-string" in message
+            else (
+                "call_arguments"
+                if "argument" in message
+                else (
+                    "clause_or_indentation"
+                    if "indent" in message
+                    or original.lstrip().startswith(("else", "elif", "except", "finally", "case"))
+                    else (
+                        "collection"
+                        if any(char in original for char in "[]{}")
+                        else "expression_or_statement"
+                    )
+                )
+            )
+        )
+        self.sanitizer_recoveries.append(record)
+
     def _sanitize_syntax(self, source: str) -> str:
         """Iteratively fix SyntaxErrors/SyntaxWarnings by commenting bad lines.
 
@@ -423,7 +838,16 @@ class PythonEmitter:
         is treated like an error so convert does not spam stderr and output
         stays warning-clean under ``py_compile``.
         """
-        source = self._rewrite_invalid_brace_escapes(source)
+        rewritten = self._rewrite_invalid_brace_escapes(source)
+        if source != rewritten:
+            for line, (before, after) in enumerate(
+                zip(source.splitlines(), rewritten.splitlines(), strict=False), 1
+            ):
+                if before != after:
+                    self._record_sanitizer(
+                        source, line, "Repaired invalid string escape", before, "syntax_warning"
+                    )
+        source = rewritten
         max_passes = max(200, len(source.split("\n")))
         for _ in range(max_passes):
             with warnings.catch_warnings(record=True) as caught:
@@ -431,6 +855,9 @@ class PythonEmitter:
                 try:
                     compile(source, "<sanitize>", "exec")
                 except SyntaxError as exc:
+                    self._record_sanitizer(
+                        source, exc.lineno or 0, str(exc), (exc.text or "").strip()
+                    )
                     fixed = self._fix_one_syntax_error(source, exc)
                     if fixed is None or fixed == source:
                         break
@@ -440,6 +867,14 @@ class PythonEmitter:
                 warn_fixed = self._fix_syntax_warnings(source, caught)
                 if warn_fixed is None or warn_fixed == source:
                     return self._drop_orphan_groovy_stubs(source)
+                for warning in caught:
+                    self._record_sanitizer(
+                        source,
+                        warning.lineno,
+                        str(warning.message),
+                        source.splitlines()[warning.lineno - 1],
+                        "syntax_warning",
+                    )
                 source = warn_fixed
         return self._drop_orphan_groovy_stubs(source)
 

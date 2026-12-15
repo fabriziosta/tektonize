@@ -132,31 +132,32 @@ class TestMultilineTernary:
 
 
 class TestMatchCaseIndent:
-    """Groovy brace ``switch``/``case`` absorb to TODO (not half-live match/case)."""
+    """Groovy brace ``switch``/``case`` convert to live ``match``/``case``."""
 
-    def test_switch_absorbed_as_todo_compiles(self, tmp_path: Path) -> None:
+    def test_switch_converts_to_match_and_compiles(self, tmp_path: Path) -> None:
         body = (
-            "{\n"
             "        switch (type) {\n"
             "            case DeploymentType.RPM:\n"
-            "                return new RpmDeployment()\n"
+            "                return RpmDeployment()\n"
             "            default:\n"
-            "                throw new IllegalArgumentException('bad')\n"
+            "                raise ValueError('bad')\n"
             "        }\n"
-            "}\n"
         )
         lines = MethodTransformer().transform_body(body)
         joined = "\n".join(lines)
-        assert "TEKTONIZE-TODO" in joined
-        assert "switch/case" in joined
+        assert "match type:" in joined
+        assert "case DeploymentType.RPM:" in joined
+        assert "case _:" in joined
         assert "# GROOVY: case" not in joined
         assert "# GROOVY: switch" not in joined
-        # No live match/case residue that would IndentationError under sanitize.
-        assert not any(
-            ln.strip().startswith("match ") and not ln.strip().startswith("#") for ln in lines
-        )
-        wrapper = "def create(type):\n" + "\n".join(
-            ("    " + ln if ln.strip() else ln) for ln in lines
+        # No empty-body ``pass`` between ``match`` and first ``case``.
+        assert "pass" not in joined
+        wrapper = (
+            "class DeploymentType:\n"
+            "    RPM = 'rpm'\n"
+            "class RpmDeployment:\n"
+            "    pass\n"
+            "def create(type):\n" + "\n".join(("    " + ln if ln.strip() else ln) for ln in lines)
         )
         path = tmp_path / "match_case.py"
         path.write_text(wrapper + "\n", encoding="utf-8")
@@ -1325,6 +1326,68 @@ class TestSoftParseFailureClusters20261019:
         assert "printParams(def params)" in norm
         assert "def towerVersion, def ansibleVersion" in norm
         assert "echo(lines.join" in norm
+        assert _issues(source) == []
+
+    def test_multiline_dot_chain_after_closure_brace(self) -> None:
+        """``collect { … }\\n    .join`` used to leave a leading-``.`` CST ERROR."""
+        source = (
+            "class Foo {\n"
+            "    def m() {\n"
+            "        String rendered = list.collect { x -> x }\n"
+            "            .join(', ')\n"
+            "        return rendered\n"
+            "    }\n"
+            "}\n"
+        )
+        norm = normalize_groovy_for_treesitter(source)
+        assert "}.join(', ')" in norm
+        assert "\n            .join" not in norm
+        assert _issues(source) == []
+
+    def test_untyped_constructor_formals_get_def(self) -> None:
+        """Constructors have no return type — must still inject ``def`` on bare names."""
+        source = (
+            "class Foo {\n" "    Foo(Object a, b, Bar c) {\n" "        this.a = a\n" "    }\n" "}\n"
+        )
+        norm = normalize_groovy_for_treesitter(source)
+        assert "Foo(Object a, def b, Bar c)" in norm
+        assert _issues(source) == []
+
+    def test_mixed_typed_untyped_method_formals_get_def(self) -> None:
+        source = (
+            "class Foo {\n"
+            "    private def m(String a, b) {\n"
+            "        return a\n"
+            "    }\n"
+            "}\n"
+        )
+        norm = normalize_groovy_for_treesitter(source)
+        assert "m(String a, def b)" in norm
+        assert _issues(source) == []
+
+    def test_javadoc_arrow_does_not_strip_class_formals(self) -> None:
+        """Javadoc ``path -> label`` must not make the class body look like a closure."""
+        source = (
+            "class Foo {\n"
+            "    /**\n"
+            '     *   folder/job -> "label"\n'
+            "     */\n"
+            "    Foo(Object script, Bar jenkinsContext, Baz paramsWrapper) {\n"
+            "        this.script = script\n"
+            "    }\n"
+            "    private def setReportUrls(String reportName, String reportUrl) {\n"
+            "        return reportUrl\n"
+            "    }\n"
+            "    def m() {\n"
+            "        list.each {String x -> x }\n"
+            "    }\n"
+            "}\n"
+        )
+        norm = normalize_groovy_for_treesitter(source)
+        assert "Foo(Object script, Bar jenkinsContext, Baz paramsWrapper)" in norm
+        assert "setReportUrls(String reportName, String reportUrl)" in norm
+        # Real closures still lose param types (inner has no leading space after ``{``).
+        assert "each {x ->" in norm or "each({x ->" in norm
         assert _issues(source) == []
 
     def test_multiline_named_build_args(self) -> None:

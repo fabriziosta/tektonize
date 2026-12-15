@@ -296,14 +296,24 @@ _METHOD_FORMAL_DECL = re.compile(
     r"[A-Za-z_]\w*\s*)\(([^;{]*)\)(\s*\{)"
 )
 
+# Constructors have no return type: ``Foo(…) {`` / ``public Foo(…) {``.
+_CONSTRUCTOR_FORMAL_DECL = re.compile(
+    r"(?m)^([ \t]*(?:(?:public|private|protected)\s+)*" r"[A-Z]\w*\s*)\(([^;{]*)\)(\s*\{)"
+)
+
 
 def rewrite_untyped_method_formals(source: str) -> str:
-    """Prefix untyped formals with ``def`` — tree-sitter treats bare names as types."""
+    """Prefix untyped formals with ``def`` — tree-sitter treats bare names as types.
+
+    Covers normal methods (return type present) and constructors (PascalCase name,
+    no return type).
+    """
 
     def repl(m: re.Match[str]) -> str:
         return m.group(1) + "(" + _add_def_to_untyped_formals(m.group(2)) + ")" + m.group(3)
 
-    return _METHOD_FORMAL_DECL.sub(repl, source)
+    result = _METHOD_FORMAL_DECL.sub(repl, source)
+    return _CONSTRUCTOR_FORMAL_DECL.sub(repl, result)
 
 
 def _add_def_to_untyped_formals(params: str) -> str:
@@ -421,7 +431,12 @@ def rewrite_quoted_gstring_wrappers(source: str) -> str:
 
 
 def rewrite_closure_signatures_and_locals(source: str) -> str:
-    """Drop typed closure params / locals that confuse tree-sitter-groovy."""
+    """Drop typed closure params / locals that confuse tree-sitter-groovy.
+
+    Only rewrites braces that are real closures (depth-0 ``->`` outside strings
+    and comments). Class / method bodies must not be treated as closures when a
+    nested closure — or a Javadoc line containing ``->`` — appears inside them.
+    """
     out: list[str] = []
     i = 0
     n = len(source)
@@ -437,8 +452,10 @@ def rewrite_closure_signatures_and_locals(source: str) -> str:
                 out.append(source[i])
                 i += 1
                 continue
+            # Recurse first so nested closures are rewritten in place; then only
+            # strip types on *this* brace if it itself is a closure signature.
             inner = rewrite_closure_signatures_and_locals(source[i + 1 : close])
-            if "->" in inner:
+            if _find_closure_arrow(inner) >= 0:
                 inner = _rewrite_closure_param_types(inner)
                 inner = _rewrite_closure_typed_locals(inner)
             out.append("{")
@@ -872,23 +889,19 @@ def _maybe_wrap_closure_inner(inner: str) -> str:
 
 
 def _find_closure_arrow(inner: str) -> int:
+    """Index of a depth-0 ``->`` outside strings/comments, or ``-1``.
+
+    Skips ``//`` and ``/* */`` so Javadoc examples like ``path -> "label"`` are
+    not mistaken for closure arrows (which would strip class/method formals).
+    """
     depth = 0
-    in_str: str | None = None
     i = 0
-    while i < len(inner) - 1:
+    n = len(inner)
+    while i < n - 1:
+        if _at_string_or_comment(inner, i):
+            i = _skip_string_or_comment(inner, i)
+            continue
         c = inner[i]
-        if in_str:
-            if c == "\\" and i + 1 < len(inner):
-                i += 2
-                continue
-            if c == in_str:
-                in_str = None
-            i += 1
-            continue
-        if c in ('"', "'"):
-            in_str = c
-            i += 1
-            continue
         if c in "([{":
             depth += 1
         elif c in ")]}":
@@ -1017,11 +1030,12 @@ def rewrite_multiline_dot_chains(source: str) -> str:
 
     tree-sitter-groovy treats a leading ``.`` on a new line as a standalone
     ERROR rather than a chained method invocation.  Only joins when the
-    preceding line ends with an expression token (identifier, ``)``, ``]``)
-    and the continuation has indentation.
+    preceding line ends with an expression token (identifier, ``)``, ``]``,
+    ``>``, or ``}`` from a closure) and the continuation has indentation.
     """
     # Preceding line must end with something chainable; continuation must be indented.
-    pattern = re.compile(r"(?m)([\w)\]>])([ \t]*)(?://[^\n]*)?\n[ \t]+\.([A-Za-z_]\w*)")
+    # ``}`` covers ``list.collect { … }\\n    .join(…)`` style chains.
+    pattern = re.compile(r"(?m)([\w)\]}>])([ \t]*)(?://[^\n]*)?\n[ \t]+\.([A-Za-z_]\w*)")
     result = source
     prev = None
     while prev != result:

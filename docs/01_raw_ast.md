@@ -39,7 +39,8 @@ payload is a **CST** serialized as JSON (`type`, `start`, `end`, optional
    - backslash line continuations (`assert x, \\\n "msg"`) → joined onto one line
    - multiline dot chains `expr\n .method()` → joined onto the preceding line
      (only when continuation is indented and preceding line ends with a chainable
-     token)
+     token: identifier, `)`, `]`, `>`, or `}` from a closure — e.g.
+     `list.collect { … }\n .join(…)`)
    - Java-style for-each `for (Type var : iterable)` → `for (var in iterable)`
      (handles `def`, simple types, and qualified generics like `Map.Entry<K, V>`)
    - multiline ternary `cond\n ? a\n : b`, `cond\n ? a : b`, and
@@ -58,8 +59,9 @@ payload is a **CST** serialized as JSON (`type`, `start`, `end`, optional
    - method pointer `obj.&method` → `__TEKTONIZE_METHOD_PTR__(obj, "method")`
    - field access `obj.@field` → `obj.field`
    - `assert expr, "msg"` → `assert expr : "msg"`
-   - untyped method formals (`printParams(params)`) → `def params` (tree-sitter
-     treats bare names as types)
+   - untyped method and constructor formals (`printParams(params)`,
+     `Foo(Object a, b)`) → `def params` / `def b` (tree-sitter treats bare names
+     as types; constructors have no return type so they need a separate match)
    - GString nested double quotes inside `${…}` → single quotes; `"'${expr}'"`
      wrappers → `"'" + (expr) + "'"` concat
    - enum: insert `;` after the last constant when fields/methods follow; add `;`
@@ -68,8 +70,11 @@ payload is a **CST** serialized as JSON (`type`, `start`, `end`, optional
      `{ … }` only for single-line / ``if / else`` chains (not multi-statement
      bodies with separate ``if { return }`` guards)
    - closure: strip typed parameters (`Map tier ->` → `tier ->`) and typed locals
-     (`String x =` → `x =`) inside closure bodies — tree-sitter misparses them
-     in nested ``each { … }``; emit does not rely on those types
+     (`String x =` → `x =`) inside **real** closure bodies only (depth-0 `->`
+     outside strings/comments) — tree-sitter misparses them in nested
+     ``each { … }``; emit does not rely on those types. Class/method bodies are
+     not treated as closures when a Javadoc line contains `->` or when a nested
+     closure exists inside them
    - ``{ return }`` / ``{ continue }`` / ``{ break }`` one-liners → with semicolon
    - bare ``assert expr`` (including trailing `//` comments) → terminate with ``;``
    - Jenkins command-style calls (no parentheses):

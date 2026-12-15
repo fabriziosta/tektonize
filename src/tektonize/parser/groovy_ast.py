@@ -143,6 +143,8 @@ class GroovyParser:
         return self.parse_source(source, str(path))
 
     def parse_source(self, source: str, file_path: str = "<string>") -> GroovySourceFile:
+        from tektonize.parser.source_bodies import attach_source_bodies
+
         normalized = normalize_groovy_for_treesitter(source)
         tree = self._parser.parse(normalized.encode("utf-8"))
         root = tree.root_node
@@ -160,7 +162,7 @@ class GroovyParser:
             self._process_top_level(child, result)
 
         if not result.parse_errors:
-            return result
+            return attach_source_bodies(result, source)
 
         from tektonize.parser.fallback_parser import parse_groovy_fallback
 
@@ -184,7 +186,7 @@ class GroovyParser:
                 "reason": "tree-sitter found no classes",
                 "classes_from_fallback": [c.name for c in fallback.classes],
             }
-            return fallback
+            return attach_source_bodies(fallback, source)
 
         # If tree-sitter got classes but missed details, merge from fallback
         merged_names: list[str] = []
@@ -211,6 +213,25 @@ class GroovyParser:
                     if not cls.constructors and fb.constructors:
                         cls.constructors = fb.constructors
                         changed = True
+                    elif cls.constructors and fb.constructors:
+                        # Fill empty tree-sitter constructor bodies from fallback.
+                        by_sig = {
+                            (
+                                c.name,
+                                tuple((p.name, str(p.type_ref)) for p in c.parameters),
+                            ): c
+                            for c in fb.constructors
+                        }
+                        for ctor in cls.constructors:
+                            key = (
+                                ctor.name,
+                                tuple((p.name, str(p.type_ref)) for p in ctor.parameters),
+                            )
+                            fb_ctor = by_sig.get(key)
+                            if fb_ctor and fb_ctor.body_text and not (ctor.body_text or "").strip():
+                                ctor.body_text = fb_ctor.body_text
+                                ctor.body_statements = list(fb_ctor.body_statements)
+                                changed = True
                 if isinstance(cls, EnumDecl) and isinstance(fb, EnumDecl):
                     if not cls.values and fb.values:
                         cls.values = fb.values
@@ -246,9 +267,9 @@ class GroovyParser:
                 "reason": "tree-sitter found no top-level methods",
                 "top_level_methods": [m.name for m in fallback.top_level_methods],
             }
-            return fallback
+            return attach_source_bodies(fallback, source)
 
-        return result
+        return attach_source_bodies(result, source)
 
     def get_raw_tree(self, source: str) -> dict[str, Any]:
         """Return the raw tree-sitter CST as a JSON-serializable dict.
@@ -543,7 +564,7 @@ class GroovyParser:
                 method.return_type = _parse_type_ref(child)
             elif child.type in ("formal_parameters", "parameters", "parameter_list"):
                 method.parameters = self._extract_parameters(child)
-            elif child.type in ("block", "closure", "body"):
+            elif child.type in ("block", "closure", "body", "constructor_body"):
                 method.body_text = _text(child)
                 method.body_statements = self._extract_block_statements(child)
             elif child.type == "annotation":
@@ -632,6 +653,11 @@ class GroovyParser:
             elif child.type == "identifier":
                 # Bare parameter name without type
                 params.append(ParameterNode(name=_text(child), location=_loc(child)))
+        from tektonize.parser.fallback_parser import _parse_param_list
+
+        recovered = _parse_param_list(_text(node).strip()[1:-1])
+        if len(recovered) > len(params):
+            return recovered
         return params
 
     def _extract_single_param(self, node: Node) -> ParameterNode:

@@ -31,6 +31,15 @@ A library may live under a parent folder named `tests` (for example this repo’
 fixture at `tests/fixtures/sample_lib/`). Only path components *under*
 `--input-dir` count; parent directories outside the root do not trigger exclusion.
 
+## Path normalization
+
+`Converter` resolves `--input-dir` (and a single-file path) before computing
+per-file relative output paths. Discovery already walks a resolved root, so a
+relative `INPUT_DIR=./tests/fixtures/sample_lib` must produce the same
+`src/…` / `vars/…` trees and report `source_file` values as an absolute input.
+Without that resolve, `Path.relative_to` fails and outputs collapse to bare
+filenames, colliding when two inputs share a basename.
+
 ## Soft vs hard outcomes
 
 Discovery failures are not “parse errors.” Skipped tests simply never appear in

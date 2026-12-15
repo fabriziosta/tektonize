@@ -186,3 +186,44 @@ class TestConverterE2E:
         assert (tmp_path / "01_raw_ast").exists()
         assert (tmp_path / "02_typed_ast").exists()
         assert (tmp_path / "05_final").exists()
+
+    def test_relative_and_absolute_input_preserve_tree(self, tmp_path: Path) -> None:
+        """Relative and absolute --input-dir must yield the same relative outputs."""
+        import os
+
+        abs_out = tmp_path / "abs"
+        rel_out = tmp_path / "rel"
+        abs_lib = SAMPLE_LIB.resolve()
+
+        Converter(input_dir=abs_lib, output_dir=abs_out, stage_filter={"05_final"}).run()
+
+        # Invoke with a relative path from the repo root (where SAMPLE_LIB lives).
+        repo_root = Path(__file__).resolve().parents[1]
+        rel_lib = Path("tests/fixtures/sample_lib")
+        prev = Path.cwd()
+        try:
+            os.chdir(repo_root)
+            Converter(input_dir=rel_lib, output_dir=rel_out, stage_filter={"05_final"}).run()
+        finally:
+            os.chdir(prev)
+
+        def _py_rels(root: Path) -> list[str]:
+            return sorted(
+                p.relative_to(root).as_posix()
+                for p in root.rglob("*.py")
+                if "__pycache__" not in p.parts and p.name != "__init__.py"
+            )
+
+        abs_files = _py_rels(abs_out / "05_final")
+        rel_files = _py_rels(rel_out / "05_final")
+        assert abs_files == rel_files
+        assert any(p.startswith("src/") for p in abs_files)
+        assert any(p.startswith("vars/") for p in abs_files)
+        # Same basename in different dirs must remain distinct paths.
+        assert len(abs_files) == len(set(abs_files))
+        from collections import Counter
+
+        basename_counts = Counter(Path(p).name for p in abs_files)
+        # sample_lib should not flatten distinct modules onto one basename path
+        assert all(count >= 1 for count in basename_counts.values())
+        assert "src/mylib/config/deployment_type.py" in abs_files

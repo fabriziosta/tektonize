@@ -116,6 +116,10 @@ class MethodDecl:
     modifiers: list[str] = field(default_factory=list)
     annotations: list[AnnotationNode] = field(default_factory=list)
     body_text: str = ""
+    original_body_text: str = ""
+    original_location: SourceLocation = field(default_factory=SourceLocation)
+    original_body_line: int = 0
+    original_body_column: int = 0
     body_statements: list[StatementNode] = field(default_factory=list)
     javadoc: str | None = None
     is_constructor: bool = False
@@ -158,6 +162,7 @@ class ClassDecl:
     methods: list[MethodDecl] = field(default_factory=list)
     constructors: list[MethodDecl] = field(default_factory=list)
     inner_classes: list[ClassDecl] = field(default_factory=list)
+    original_body_text: str = ""
     javadoc: str | None = None
     location: SourceLocation = field(default_factory=SourceLocation)
 

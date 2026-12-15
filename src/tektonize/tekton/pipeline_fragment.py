@@ -7,8 +7,12 @@ the job-invoker converter adds bindings.
 
 from __future__ import annotations
 
+import copy
+import json
 from dataclasses import dataclass, field
 from typing import Any
+
+from tektonize.tekton.task_definition import TaskDefinition
 
 
 @dataclass
@@ -18,13 +22,18 @@ class WhenCondition:
     input_param: str = ""
     operator: str = "in"  # "in" or "notin"
     values: list[str] = field(default_factory=list)
+    input_value: str | None = None
     expression: str = ""  # raw Python expression for complex conditions
 
     def to_dict(self) -> dict[str, Any]:
         if self.expression:
-            return {"expression": self.expression}
+            raise ValueError("Raw expressions cannot be serialized as Tekton when conditions")
         return {
-            "input": f"$(params.{self.input_param})",
+            "input": (
+                self.input_value
+                if self.input_value is not None
+                else f"$(params.{self.input_param})"
+            ),
             "operator": self.operator,
             "values": self.values,
         }
@@ -81,6 +90,7 @@ class PipelineFragment:
     required_params: list[str] = field(default_factory=list)
     optional_params: dict[str, str] = field(default_factory=dict)
     workspaces: list[str] = field(default_factory=list)
+    task_definitions: list[TaskDefinition] = field(default_factory=list)
     source_class: str = ""
 
     def to_dict(self) -> dict[str, Any]:
@@ -97,3 +107,49 @@ class PipelineFragment:
         if self.workspaces:
             result["workspaces"] = [{"name": w} for w in self.workspaces]
         return result
+
+    @property
+    def requirements(self) -> list[dict[str, Any]]:
+        return [
+            {"task": task.name, **requirement}
+            for task in self.task_definitions
+            for requirement in task.requirements
+        ]
+
+    def bind_credentials(self, bindings: dict[str, dict[str, Any]]) -> PipelineFragment:
+        fragment = copy.deepcopy(self)
+        fragment.task_definitions = [
+            task.bind_credentials(bindings) for task in fragment.task_definitions
+        ]
+        return fragment
+
+    def to_pipeline(self) -> dict[str, Any]:
+        """Serialize a Pipeline with inline taskSpecs, retaining every definition."""
+        spec = self.to_dict()
+        spec.pop("name", None)
+        definitions = {task.name: task.to_dict()["spec"] for task in self.task_definitions}
+        for group in ("tasks", "finally"):
+            for task in spec.get(group, []):
+                name = task["taskRef"]["name"]
+                if name in definitions:
+                    task["taskSpec"] = definitions[name]
+                    del task["taskRef"]
+        return {
+            "apiVersion": "tekton.dev/v1",
+            "kind": "Pipeline",
+            "metadata": {
+                "name": self.name,
+                **(
+                    {
+                        "annotations": {
+                            "tektonize.dev/requirements": json.dumps(
+                                self.requirements, sort_keys=True
+                            )
+                        }
+                    }
+                    if self.requirements
+                    else {}
+                ),
+            },
+            "spec": spec,
+        }

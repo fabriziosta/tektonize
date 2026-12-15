@@ -39,10 +39,54 @@ per-stage conversion reports.
    - Top-level `conversion_report.yaml` — totals, `file_results`,
      `stage_summaries`, `stage_timings_seconds`, skipped tests,
      `total_todo_markers` / `total_groovy_comments` counted **only** from
-     `05_final/**/*.py` (not from `01_*`…`04_emitted` intermediates)
+     `05_final/**/*.py` (not from `01_*`…`04_emitted` intermediates), plus
+     structured `operation_issues` per file and
+     `total_operation_issues` / `operation_issue_summary` (reason codes and
+     dispositions: converted / binding_required / unsupported /
+     sanitizer_recovery). Marker counts remain for compatibility.
    - Per-stage `*/conversion_report.yaml` — each error is
      `{message, details}` (parse stages fill `details` with span/context from
      `parse_diagnostics`)
+
+## Coverage and source attribution
+
+Converted operations come from the shared lowering analysis, never from comments
+such as `# TaskStep(...)`. Credential/image requirements remain `binding_required`.
+Legacy TODO/GROOVY/stub comments are tokenized as Python comments so marker-like
+strings do not create issues. Actual sanitizer repairs, including warning repairs, are recorded separately with
+source owner, labeled fallback spans, original body and root-cause category.
+
+`start_line` / `end_line` refer to original Groovy operation spans when available and
+`extras.span_kind` identifies the granularity. A span of zero means unavailable.
+Stable `extras.operation_id` values use source signatures and token sequences;
+wrapper expansion retains call sites. Generated comment positions live in
+`extras.output_line`. Independent `analysis_blocker` records come directly from
+analysis, regardless of emitted token-name heuristics. Blocked methods include
+`unresolved_dependency`; reporting them does not turn a soft semantic gap into a
+hard file failure. Consolidating a blocked body can reduce marker counts without
+converting its operations, so TODO reductions are not a coverage percentage.
+
+The root `binding-requirements.json` contains an editable `profile` section and
+unresolved `requirements`, and unbound `source_requirements` for traceability. Empty placeholders require real supplied choices.
+It is written even when intermediate stage directories are disabled.
+
+`source-manifest.json` fingerprints the captured Groovy input and referenced
+available library resources. It records imports, signatures, syntactic call
+references, constructor candidates and resource requirements, without claiming
+complete dynamic dispatch resolution. It is also written without intermediates.
+
+Per-file `declarative_pipelines` summaries distinguish captured structure from
+supported/blocked lifecycle execution and count supported/total isolated bodies.
+They include `execution_mode`, independent `execution_blockers` and source
+dependency edges. `declarative_lifecycle_converted` refers only to the supported
+sequential shared-state subset; it does not assert cluster admission or bindings.
+`stage_body_converted` issues refer only to the selected steps body, not its guard,
+post actions or enclosing pipeline. Unresolved directives, parameters and bodies
+retain source-scoped diagnostics. File emission success retains its existing meaning.
+Dependencies can include `factory_contract` records with `status: inspection_only`:
+constructor signatures and lazy getter targets remain inspectable even if the
+caller is invalid. These records do not make the lifecycle executable or count as
+converted operations. Check `model.execution` before building the complete artifact.
 
 ## Hard vs soft failures (recap)
 
@@ -60,7 +104,8 @@ are still produced for the run.
 ## End state
 
 Consumers should treat **`05_final/`** as the conversion product: Python modules
-describing incomplete Tekton tasks and pipeline fragments, with
-`TEKTONIZE-TODO` markers for Tekton/DSL follow-up and `# GROOVY:` comments for
-lines that could not be converted to Python. The CLI report prints both counts
-from this tree only (`rg TEKTONIZE-TODO output/<run>/05_final`).
+describing incomplete Tekton tasks and pipeline fragments. Follow-up work appears
+as structured stubs (env / SecretRef / timeout / git-clone / …), searchable
+`TEKTONIZE-TODO` markers for out-of-core gaps, and `# GROOVY:` comments for lines
+that could not be converted to Python. The CLI report prints TODO and GROOVY
+counts from this tree only (`rg TEKTONIZE-TODO output/<run>/05_final`).

@@ -50,6 +50,20 @@ class MethodTransformer:
         if not body:
             return ["pass"]
 
+        import ast
+
+        body_lines = body.splitlines()
+        if body_lines:
+            try:
+                expression = ast.parse(body_lines[-1].strip().rstrip(";"), mode="eval")
+                if isinstance(
+                    expression.body, (ast.Constant, ast.Name, ast.BinOp, ast.Compare, ast.IfExp)
+                ) and not body_lines[-1].startswith((" ", "\t")):
+                    body_lines[-1] = "return " + body_lines[-1].strip().rstrip(";")
+                    body = "\n".join(body_lines)
+            except SyntaxError:
+                pass
+
         renames = self._collect_local_renames(body, param_names)
         if rename_source and rename_source.strip():
             src = self._unwrap_method_body(rename_source)
@@ -67,9 +81,12 @@ class MethodTransformer:
         # Absorb multiline call tails (buildAndExecute(, foo({) so the emit
         # compile-sanitizer cannot cascade-comment live Python as GROOVY.
         call_absorb_depth = 0
-        # Orphan switch/case span without a live ``match``.
+        # Orphan switch/case span without a live ``match`` (absorb as TODO).
         switch_absorb = False
         switch_absorb_indent = -1
+        # Full ``switch (expr) {…}`` → live ``match expr:`` rewrite.
+        switch_convert = False
+        switch_convert_indent = -1
         # Live ``x = """`` … ``"""`` — emit body as string content (not GROOVY).
         triple_quote: str | None = None
         # Nested ``def foo(self,…):`` inside a method body (AST bleed).
@@ -123,6 +140,58 @@ class MethodTransformer:
                     )
                 )
                 continue
+
+            if switch_convert:
+                if not stripped_raw:
+                    continue
+                ind = len(line) - len(line.lstrip())
+                if stripped_raw in ("}", "};") and ind <= switch_convert_indent:
+                    switch_convert = False
+                    continue
+                if ind < switch_convert_indent and stripped_raw.startswith(
+                    ("def ", "class ", "return ", "if ", "for ")
+                ):
+                    switch_convert = False
+                    # Fall through and process this line normally.
+                else:
+                    case_indent = " " * (switch_convert_indent + 4)
+                    body_indent = " " * (switch_convert_indent + 8)
+                    if stripped_raw.startswith("case ") or stripped_raw.startswith("case\t"):
+                        # ``case VALUE:`` / ``case VALUE: stmt``
+                        rest = stripped_raw[len("case ") :].lstrip()
+                        if ":" in rest:
+                            val, _, after = rest.partition(":")
+                            val = val.strip()
+                            after = after.strip()
+                            result.append(f"{case_indent}case {val}:")
+                            if after and after != "break":
+                                result.append(f"{body_indent}{after}")
+                            has_valid_line = True
+                        continue
+                    if stripped_raw == "default:" or stripped_raw.startswith("default:"):
+                        after = stripped_raw[len("default:") :].strip()
+                        result.append(f"{case_indent}case _:")
+                        if after and after != "break":
+                            result.append(f"{body_indent}{after}")
+                        has_valid_line = True
+                        continue
+                    if stripped_raw in ("break", "break;"):
+                        continue
+                    # Body statement — re-indent under the current case.
+                    body_line = body_indent + stripped_raw.rstrip(";")
+                    # Recurse lightly through _transform_line for throw/etc.
+                    converted_body = self._transform_line(body_indent + stripped_raw)
+                    if converted_body is not None:
+                        cb = converted_body.strip()
+                        if cb.startswith("#"):
+                            result.append(body_indent + cb)
+                        else:
+                            result.append(body_indent + cb.rstrip(";"))
+                        has_valid_line = True
+                    else:
+                        result.append(body_line)
+                        has_valid_line = True
+                    continue
 
             if switch_absorb:
                 if not stripped_raw:
@@ -257,12 +326,22 @@ class MethodTransformer:
                         call_absorb_depth = 1
                         break
 
-                    # Groovy ``switch`` / brace-style ``case`` / stray ``default:``.
-                    if (
-                        conv_stripped.startswith("switch ")
-                        or re.match(r"^switch\s*\(", conv_stripped)
-                        or conv_stripped == "default:"
-                        or conv_stripped.startswith("default:")
+                    # Groovy ``switch (expr) {`` → live ``match expr:``.
+                    sw = re.match(
+                        r"^switch\s*\((.+)\)\s*\{\s*$",
+                        conv_stripped,
+                    ) or re.match(r"^switch\s+(.+?)\s*\{\s*$", conv_stripped)
+                    if sw:
+                        expr = sw.group(1).strip()
+                        result.append(f"{piece_indent}match {expr}:")
+                        switch_convert = True
+                        switch_convert_indent = len(piece) - len(piece.lstrip())
+                        has_valid_line = True
+                        continue
+                    # Orphan ``default:`` / brace-less switch opener → TODO absorb.
+                    if conv_stripped == "default:" or (
+                        conv_stripped.startswith("default:")
+                        and not self._has_live_match(result, len(piece) - len(piece.lstrip()))
                     ):
                         result.append(
                             todo_comment(
@@ -433,6 +512,8 @@ class MethodTransformer:
                         continue
 
                     # Half-converted collectEntries / filter(k, v ->) → one TODO.
+                    # (Simple single-line collectEntries already became a dict
+                    # comprehension in ExpressionTransformer.)
                     if (
                         "__TEKTONIZE_COLLECT_ENTRIES__" in conv_stripped
                         or "collectEntries" in conv_stripped
@@ -537,6 +618,19 @@ class MethodTransformer:
         if not has_valid_line:
             result.append(f"pass  # {todo_text('convert method body')}")
 
+        # Groovy returns its final expression. Limit this to a complete Python
+        # expression at method scope; unsupported/control-flow tails stay explicit.
+        import ast
+
+        if result:
+            try:
+                tree = ast.parse("\n".join(result))
+                if tree.body and isinstance(tree.body[-1], ast.Expr):
+                    tail = tree.body[-1]
+                    if tail.end_lineno == tail.lineno:
+                        result[tail.lineno - 1] = "return " + result[tail.lineno - 1]
+            except SyntaxError:
+                pass
         return result if result else ["pass"]
 
     @staticmethod
@@ -606,11 +700,16 @@ class MethodTransformer:
         ident_re = re.compile(r"\b(" + "|".join(re.escape(n) for n in names) + r")\b")
 
         def rewrite_code(chunk: str) -> str:
-            """Rename idents not preceded by ``.``."""
+            """Rename idents not preceded by ``.`` (except ``self.`` / ``this.``)."""
 
             def repl(m: re.Match[str]) -> str:
                 start = m.start()
                 if start > 0 and chunk[start - 1] == ".":
+                    # Field writes ``self.paramsWrapper = …`` must match snake_case
+                    # Python fields; Map/config attrs stay camelCase.
+                    prefix = chunk[max(0, start - 5) : start]
+                    if prefix.endswith("self.") or prefix.endswith("this."):
+                        return renames[m.group(1)]
                     return m.group(0)
                 return renames[m.group(1)]
 
@@ -746,7 +845,10 @@ class MethodTransformer:
             if not ln.strip():
                 out.append("")
                 continue
-            if min_indent and ln[:min_indent].strip() == "":
+            # When min_indent is 0, still keep relative indents (``try`` / body).
+            # ``min_indent and …`` used to fall through to ``lstrip()`` and flatten
+            # ``    return …`` under a column-0 ``try {``.
+            if ln[:min_indent].strip() == "":
                 out.append(ln[min_indent:])
             else:
                 out.append(ln.lstrip())
@@ -1911,9 +2013,12 @@ class MethodTransformer:
 
             next_stripped = lines[j].strip()
             next_indent = len(lines[j]) - len(lines[j].lstrip())
-            # Clause continuations (elif/else/except/finally) are siblings,
+            # Clause continuations (elif/else/except/finally/case) are siblings,
             # not block content — the body is empty regardless of raw indent.
+            # Exception: ``case`` under ``match`` *is* the match body (Python 3.10+).
             is_clause = any(next_stripped.startswith(cp) for cp in _clause_prefixes)
+            if stripped.startswith("match ") and next_stripped.startswith("case "):
+                is_clause = False
             if next_indent <= indent or is_clause:
                 result.append(" " * (indent + 4) + "pass")
 
